@@ -401,7 +401,7 @@ export class App extends React.Component<AppProps, AppState> {
   suppressSeekPublishUntil = 0;
   youtubePauseTimer: number | undefined = undefined;
   playbackGestureTimer: number | undefined = undefined;
-  soundUnlockedMedia = "";
+  remoteSharePlayAttempt = 0;
   youtubeStartByMe = false;
   youtubeStartUrl = "";
   youtubeStartTimer: number | undefined = undefined;
@@ -445,7 +445,6 @@ export class App extends React.Component<AppProps, AppState> {
   consumerConn?: RTCPeerConnection;
   remoteShareStream?: MediaStream;
   remoteShareAttachedIds = new Set<string>();
-  soundVerifyTimer: number | undefined = undefined;
   progressUpdater?: number;
   heartbeat: number | undefined = undefined;
   syncUpdater: number | undefined = undefined;
@@ -577,7 +576,6 @@ export class App extends React.Component<AppProps, AppState> {
     this.clearCountdownTimers();
     window.clearTimeout(this.errorMessageTimeout);
     window.clearTimeout(this.successMessageTimeout);
-    window.clearTimeout(this.soundVerifyTimer);
     window.clearTimeout(this.audioCheckTimer);
     releaseAdaptivePlayers({
       hls: window.watchparty.hls,
@@ -882,7 +880,6 @@ export class App extends React.Component<AppProps, AppState> {
           soundPromptMedia: "",
         },
         async () => {
-          this.soundUnlockedMedia = "";
           const leftVideo = this.HTMLInterface.getVideoEl();
 
           releaseAdaptivePlayers({
@@ -925,10 +922,10 @@ export class App extends React.Component<AppProps, AppState> {
               });
               return;
             }
-            if (this.playingScreenShare() || this.playingFileShare()) {
-              await this.setupRTCConnections();
+            if (leftVideo && !this.localStreamToPublish) {
+              leftVideo.muted = false;
             }
-            this.armShareSoundPrompt();
+            await this.setupRTCConnections();
             return;
           }
           if (this.usingYoutube() && !this.YouTubeInterface.isReady()) {
@@ -3099,7 +3096,7 @@ export class App extends React.Component<AppProps, AppState> {
     }
     pc.ontrack = (event: RTCTrackEvent) => {
       const leftVideo = this.HTMLInterface.getVideoEl();
-      if (!leftVideo) {
+      if (!leftVideo || this.consumerConn !== pc) {
         return;
       }
       const tracks = collectRemoteShareTracks(
@@ -3118,26 +3115,13 @@ export class App extends React.Component<AppProps, AppState> {
       if (event.track.kind === "audio" && this.state.shareAudioMissing) {
         this.setState({ shareAudioMissing: false });
       }
-      const startRemoteTrack = () => {
-        if (
-          event.track.kind === "audio" &&
-          navigator.maxTouchPoints > 0 &&
-          !navigator.userActivation?.hasBeenActive &&
-          this.soundUnlockedMedia !== this.state.roomMedia
-        ) {
-          // Touch browsers frequently accept a remote track but block its
-          // audio until a real tap. Surface the existing activation control
-          // immediately instead of leaving a silent, apparently-playing feed.
-          this.localSetMute(true);
-          this.armShareSoundPrompt();
+      event.track.onunmute = () => {
+        if (this.consumerConn === pc && leftVideo.paused) {
+          void this.localPlay();
         }
-        // Always call play() again, even if the element already plays: a
-        // reattached srcObject pauses it, and a late audio track needs it.
-        // localPlay re-shows "Ativar som" when the browser refuses.
-        void this.localPlay();
       };
-      event.track.onunmute = startRemoteTrack;
-      startRemoteTrack();
+      // A fresh srcObject needs its own play attempt, including after late audio.
+      void this.localPlay();
     };
     return pc;
   };
@@ -3202,40 +3186,25 @@ export class App extends React.Component<AppProps, AppState> {
     }
   };
 
-  // After "Ativar som"/"Recuperar som": if audio tracks exist but playback
-  // still looks stalled, reattach a fresh stream and play once more.
+  // After a tap, check that the peer is still sending audio samples.
   verifyRemoteShareAudio = async () => {
+    const pc = this.consumerConn;
     const video = this.HTMLInterface.getVideoEl();
     const stream = video?.srcObject as MediaStream | null;
     const hasLiveAudio = stream
       ?.getAudioTracks()
       .some((track) => track.readyState === "live");
-    if (!video || !stream || !hasLiveAudio || video.muted) {
+    if (!pc || !video || !stream || !hasLiveAudio || video.muted) {
       return;
     }
     const before = await this.getInboundAudioSamples();
     await new Promise((resolve) => window.setTimeout(resolve, 1_200));
-    if (video.srcObject !== stream || video.muted) {
-      return;
-    }
     const after = await this.getInboundAudioSamples();
-    if (!remoteAudioLooksStalled(video.paused, before, after)) {
+    if (this.consumerConn !== pc || video.srcObject !== stream || video.muted) {
       return;
     }
-    debugLog("[share-audio] audio looks stalled, reattaching once");
-    this.attachRemoteShareStream(
-      collectRemoteShareTracks(stream.getTracks(), undefined),
-    );
-    try {
-      await video.play();
-    } catch (e: any) {
-      console.warn("[share-audio] retry play failed", e?.name);
-      if (e?.name === "NotAllowedError") {
-        this.localSetMute(true);
-        this.setState({ isAutoPlayable: false });
-        void video.play().catch(() => undefined);
-        return;
-      }
+    if (!remoteAudioLooksStalled(false, before, after)) {
+      return;
     }
     // A fresh srcObject cannot revive a sender that stopped after F5.
     // Ask the sharer to open a new connection for us.
@@ -3574,20 +3543,22 @@ export class App extends React.Component<AppProps, AppState> {
   };
 
   localPlay = async (attempt = 0) => {
-    if (!this.state.roomMedia) {
+    const media = this.state.roomMedia;
+    if (!media) {
+      return;
+    }
+    if (this.isRemoteShareViewer()) {
+      this.playRemoteShare();
       return;
     }
     const canAutoplay = this.state.isAutoPlayable || (await testAutoplay());
     this.setState(
       { roomPaused: false, isAutoPlayable: canAutoplay },
       async () => {
-        const remoteShareUnlocked =
-          this.soundUnlockedMedia === this.state.roomMedia &&
-          this.isRemoteShareViewer();
-        if (remoteShareUnlocked) {
-          this.localSetMute(false);
-          this.localSetVolume(1);
-        } else if (
+        if (this.state.roomMedia !== media) {
+          return;
+        }
+        if (
           !this.state.isAutoPlayable ||
           (this.localStreamToPublish && !this.isLocalStreamAFile)
         ) {
@@ -3610,12 +3581,8 @@ export class App extends React.Component<AppProps, AppState> {
               e?.name === "AbortError") &&
             !this.Player().isMuted()
           ) {
-            // Tablets commonly block the first unmuted play. Start the stream
-            // muted so video/tracks remain connected, then show the explicit
-            // "Ativar som" action which supplies the required user gesture.
             this.localSetMute(true);
             this.setState({ isAutoPlayable: false });
-            this.armShareSoundPrompt();
             try {
               await this.Player().playVideo();
               return;
@@ -3633,6 +3600,7 @@ export class App extends React.Component<AppProps, AppState> {
   };
 
   localPause = () => {
+    this.remoteSharePlayAttempt += 1;
     this.setState({ roomPaused: true }, async () => {
       this.Player().pauseVideo();
     });
@@ -3648,49 +3616,71 @@ export class App extends React.Component<AppProps, AppState> {
     this.refreshControls();
   };
 
-  // Must run from a user gesture (tap): unmutes and starts playback in this
-  // same turn. Waiting on setState drops the gesture and tablets stay silent.
-  activateSound = () => {
+  playRemoteShare = (activateSound = false, retryAbort = true) => {
+    const video = this.HTMLInterface.getVideoEl();
+    const stream = this.remoteShareStream;
     const media = this.state.roomMedia;
-    const isOwnShare = Boolean(
-      this.localStreamToPublish && !this.isLocalStreamAFile,
+    if (!video || !stream || video.srcObject !== stream) {
+      return;
+    }
+    const hasAudio = stream.getAudioTracks().some(
+      (track) => track.readyState === "live",
     );
-    if (!isOwnShare && this.isRemoteShareViewer()) {
-      this.soundUnlockedMedia = media;
-      const video = this.HTMLInterface.getVideoEl();
-      const current =
-        (video?.srcObject as MediaStream | null) ?? this.remoteShareStream;
-      if (current) {
-        this.attachRemoteShareStream(
-          collectRemoteShareTracks(current.getTracks(), undefined),
-        );
-      }
-      if (!video) {
+    if (activateSound) {
+      if (!hasAudio) {
         return;
       }
       video.muted = false;
-      video.volume = 1;
-      const playPromise = video.play();
-      this.setState({
-        isAutoPlayable: true,
-        soundPromptMedia: "",
-        roomPaused: false,
-      });
-      void playPromise
-        ?.then(() => {
-          window.clearTimeout(this.soundVerifyTimer);
-          this.soundVerifyTimer = window.setTimeout(
-            () => void this.verifyRemoteShareAudio(),
-            300,
-          );
-        })
-        .catch(() => {
-          video.muted = true;
-          this.soundUnlockedMedia = "";
-          this.setState({ isAutoPlayable: false, soundPromptMedia: media });
-          void video.play().catch(() => undefined);
-          this.showWarningMessage("Toque novamente para ativar o som.", 4000);
+      if (video.volume === 0) {
+        video.volume = 1;
+      }
+    }
+    const attempt = ++this.remoteSharePlayAttempt;
+    const isCurrent = () =>
+      attempt === this.remoteSharePlayAttempt &&
+      this.state.roomMedia === media &&
+      this.remoteShareStream === stream &&
+      video.srcObject === stream;
+
+    // Call play synchronously on the real stream so a tap carries its activation.
+    void video.play().then(
+      () => {
+        if (!isCurrent()) {
+          return;
+        }
+        this.setState({
+          roomPaused: false,
+          soundPromptMedia:
+            hasAudio && video.muted ? this.state.soundPromptMedia : "",
         });
+        if (activateSound && !video.muted) {
+          void this.verifyRemoteShareAudio();
+        }
+      },
+      (error: DOMException) => {
+        if (!isCurrent()) {
+          return;
+        }
+        if (error.name === "AbortError" && retryAbort) {
+          this.playRemoteShare(activateSound, false);
+        } else if (
+          error.name === "NotAllowedError" &&
+          hasAudio &&
+          !video.muted
+        ) {
+          video.muted = true;
+          this.setState({ soundPromptMedia: media });
+          this.playRemoteShare(false, false);
+        } else if (error.name !== "AbortError") {
+          console.warn("[share-audio] playback failed", error);
+        }
+      },
+    );
+  };
+
+  activateSound = () => {
+    if (this.isRemoteShareViewer()) {
+      this.playRemoteShare(true);
       return;
     }
     if (this.usingYoutube()) {
@@ -3746,20 +3736,6 @@ export class App extends React.Component<AppProps, AppState> {
       void video.play().catch(() => undefined);
       this.showWarningMessage("Toque novamente para ativar o som.", 4000);
     });
-  };
-
-  armShareSoundPrompt = () => {
-    const media = this.state.roomMedia;
-    if (!media || (!this.playingScreenShare() && !this.playingFileShare())) {
-      return;
-    }
-    if (this.localStreamToPublish) {
-      return;
-    }
-    if (this.soundUnlockedMedia === media || this.state.soundPromptMedia === media) {
-      return;
-    }
-    this.setState({ soundPromptMedia: media });
   };
 
   publishSeek = (time: number) => {
@@ -3952,6 +3928,13 @@ export class App extends React.Component<AppProps, AppState> {
   };
 
   localToggleMute = () => {
+    if (
+      this.isRemoteShareViewer() &&
+      this.state.soundPromptMedia === this.state.roomMedia
+    ) {
+      this.activateSound();
+      return;
+    }
     this.localSetMute(!this.Player().isMuted());
   };
 

@@ -49,6 +49,7 @@ const defaults = {
   PORT: 8080, // Port to use for server
   HOST: "0.0.0.0", // Host interface to bind server to
   CORS_ALLOWED_ORIGINS: "", // Optional, comma-delimited list of allowed CORS origins
+  MEDIA_CONNECT_ORIGINS: "", // Optional, comma-delimited HLS/DASH media origins
   RATE_LIMIT_WINDOW_MS: 60000, // Window size for API rate-limiting
   RATE_LIMIT_MAX: 240, // Max requests per window per IP
   TRUST_PROXY_HOPS: 2, // Reverse proxies in front of the app (Cloudflare + Render = 2). Needed for the real client IP in rate limiting

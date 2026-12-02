@@ -77,6 +77,8 @@ O frontend pode ficar na Vercel. Socket.IO, coturn e o SFU precisam de um servi�
 
 O botão de recuperar som pede uma nova tentativa de reprodução a partir de um gesto de quem assiste. Isso é necessário em tablets e no iOS.
 
+Para HLS e DASH, configure `MEDIA_CONNECT_ORIGINS` com as origens HTTPS dos manifestos e segmentos que o player pode buscar. O provedor precisa aceitar a origem do WebCine via CORS. O endpoint `/version` permite conferir qual revisão o ambiente está servindo.
+
 ### CORS
 
 Em produção, liste os domínios do frontend no backend:
@@ -111,9 +113,12 @@ O site fica atrás de Cloudflare e Render. `TRUST_PROXY_HOPS` (padrão `2`) é o
 
 - CORS: `npm run test:cors`
 - Unitários: `npm run test:unit`
+- Sala e sinalização: `npm run test:server`
 - E2E (Playwright): `npm run test:e2e`
 
-Os E2E cobrem criar sala e entrar, abrir e fechar o chat, usar a playlist, e o layout mobile (320px e 390px) da topbar e do modal. No CI, em pull request para `main`, CORS e E2E rodam automaticamente.
+Os E2E cobrem entrada e retomada de sala, chat, playlist, transmissão com áudio tardio e layout móvel. O CI executa a suíte em pull requests e atualizações da `main`, testa persistência com um Postgres efêmero e verifica a inicialização da imagem final.
+
+O [mapa de auditoria técnica](docs/auditoria-tecnica.md) reúne as correções, as medições e os próximos testes de áudio e rede.
 
 ## Stack
 

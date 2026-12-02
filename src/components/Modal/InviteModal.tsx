@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { Modal, TextInput, ActionIcon } from "@mantine/core";
+import React, { useRef, useState } from "react";
+import { Button, Modal, Stack, Text, TextInput } from "@mantine/core";
 import { IconCopy } from "@tabler/icons-react";
 
 export const InviteModal = ({
@@ -7,11 +7,20 @@ export const InviteModal = ({
 }: {
   closeInviteModal: () => void;
 }) => {
-  const [inviteLinkCopied, setInviteLinkCopied] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<"idle" | "copying" | "copied" | "failed">("idle");
+  const linkInput = useRef<HTMLInputElement>(null);
+  const inviteLink = window.location.href;
 
-  const handleCopyInviteLink = () => {
-    navigator.clipboard.writeText(window.location.href);
-    setInviteLinkCopied(true);
+  const handleCopyInviteLink = async () => {
+    setCopyStatus("copying");
+    try {
+      await navigator.clipboard.writeText(inviteLink);
+      setCopyStatus("copied");
+    } catch {
+      linkInput.current?.focus();
+      linkInput.current?.select();
+      setCopyStatus("failed");
+    }
   };
 
   return (
@@ -19,30 +28,24 @@ export const InviteModal = ({
       opened
       centered
       onClose={closeInviteModal}
-      title="Convide sua galera para assistir junto"
+      title="Convide pessoas para assistir junto"
     >
-      <TextInput
-        label="Copie e compartilhe este link:"
-        readOnly
-        onClick={(e) => {
-          const input = e.currentTarget.querySelector("input") || (e.target as HTMLInputElement);
-          if (input) {
-            input.select();
-          }
-          handleCopyInviteLink();
-        }}
-        rightSection={
-          <ActionIcon onClick={handleCopyInviteLink} color="teal">
-            <IconCopy size={16} />
-          </ActionIcon>
-        }
-        defaultValue={window.location.href}
-      />
-      {inviteLinkCopied && (
-        <div style={{ marginTop: 15 }}>
-          <b style={{ color: "green" }}>Link copiado para a area de transferencia.</b>
-        </div>
-      )}
+      <Stack gap="sm">
+        <TextInput label="Link da sala" ref={linkInput} readOnly value={inviteLink} />
+        <Button
+          color="webgold"
+          size="md"
+          leftSection={<IconCopy size={18} aria-hidden="true" />}
+          loading={copyStatus === "copying"}
+          onClick={handleCopyInviteLink}
+        >
+          Copiar link
+        </Button>
+        <Text size="sm" role="status">
+          {copyStatus === "copied" && "Link copiado."}
+          {copyStatus === "failed" && "Não foi possível copiar. Copie o link no campo acima."}
+        </Text>
+      </Stack>
     </Modal>
   );
 };

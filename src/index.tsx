@@ -22,7 +22,7 @@ import { InstallPrompt } from "./components/InstallPrompt/InstallPrompt";
 import { serverPath } from "./utils/serverPath";
 import config from "./config";
 import { DEFAULT_STATE, MetadataContext } from "./MetadataContext";
-import { createTheme, MantineProvider } from "@mantine/core";
+import { Button, Container, createTheme, MantineProvider } from "@mantine/core";
 import { t } from "./i18n";
 import {
   ThemeModeContext,
@@ -34,6 +34,7 @@ import {
   type ThemeMode,
 } from "./ThemeModeContext";
 import { initAnalytics, runWhenIdle } from "./utils/analytics";
+import { loadRouteModule } from "./utils/routeModule";
 
 const theme = createTheme({
   white: "whitesmoke",
@@ -133,12 +134,34 @@ const theme = createTheme({
   },
 });
 
-const Debug = lazy(() => import("./components/Debug/Debug"));
+function RouteLoadError() {
+  return (
+    <Container component="main" id="conteudo" size="sm" py="xl">
+      <div role="alert">
+        <h1>Não foi possível carregar esta página</h1>
+        <p>Confira a conexão e tente abrir o mesmo link novamente.</p>
+      </div>
+      <Button onClick={() => window.location.reload()}>Tentar novamente</Button>
+    </Container>
+  );
+}
+
+const routeLoadFallback = { default: RouteLoadError };
+const Debug = lazy(() =>
+  loadRouteModule(() => import("./components/Debug/Debug"), routeLoadFallback),
+);
+type WatchAppProps = React.ComponentProps<typeof import("./components/App/App").App>;
 const WatchApp = lazy(() =>
-  import("./components/App/App").then((mod) => ({ default: mod.App })),
+  loadRouteModule<{ default: React.ComponentType<WatchAppProps> }>(
+    () => import("./components/App/App").then((mod) => ({ default: mod.App })),
+    routeLoadFallback,
+  ),
 );
 const CreatePage = lazy(() =>
-  import("./components/Create/Create").then((mod) => ({ default: mod.Create })),
+  loadRouteModule(
+    () => import("./components/Create/Create").then((mod) => ({ default: mod.Create })),
+    routeLoadFallback,
+  ),
 );
 
 const SITE_URL = "https://webcinetv.com.br";

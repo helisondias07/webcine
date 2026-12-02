@@ -21,6 +21,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=builder /app/build ./build
 COPY public ./public
 COPY server ./server
+COPY shared ./shared
 COPY global.d.ts ./global.d.ts
 COPY words ./words
 

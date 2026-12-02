@@ -22,6 +22,8 @@ import { resolveShard } from "./utils/resolveShard.ts";
 import { makeRoomName } from "./utils/moniker.ts";
 import { getStats } from "./utils/getStats.ts";
 import { createHmac } from "node:crypto";
+import { parseHttpUrl } from "../shared/safeUrls.ts";
+import { isAllowedRoomMedia } from "./utils/roomMedia.ts";
 
 if (process.env.NODE_ENV === "development") {
   axios.interceptors.request.use(
@@ -82,6 +84,9 @@ const corsAllowedOrigins = new Set(
     .filter(Boolean),
 );
 const frontendOrigin = normalizeOrigin(config.FRONTEND_URL);
+const mediaConnectOrigins = Array.from(
+  new Set(String(config.MEDIA_CONNECT_ORIGINS ?? "").split(",").map(normalizeOrigin).filter(Boolean)),
+);
 if (frontendOrigin) {
   corsAllowedOrigins.add(frontendOrigin);
 }
@@ -145,53 +150,49 @@ if (config.SSL_KEY_FILE && config.SSL_CRT_FILE) {
 server?.listen(config.PORT, config.HOST);
 
 const io = new Server(server, { cors: corsOptions, transports: ["websocket"] });
-io.engine.use(async (req: any, res: Response, next: () => void) => {
+io.engine.use((req: any, _res: Response, next: (error?: Error) => void) => {
   const roomId = req._query.roomId;
-  if (!roomId) {
+  if (typeof roomId !== "string" || !roomId || !postgres) {
     return next();
   }
-  // Attempt to ensure the room being connected to is loaded in memory
-  // If it doesn't exist, we may fail later with "invalid namespace"
   const shard = resolveShard(roomId);
   const key = "/" + roomId;
-  // Check to make sure this shard should load this room
-  const isCorrectShard = !config.SHARD || shard === Number(config.SHARD);
-  // Get the room data from postgres
-  const persistedRoom = (
-    await postgres?.query<PersistentRoom>(
-      `SELECT * from room where "roomId" = $1`,
-      [key],
-    )
-  )?.rows?.[0];
-  if (isCorrectShard && !rooms.has(key)) {
-    // Use a pending-load map to prevent duplicate Room creation under concurrent requests
-    if (!pendingRoomLoads.has(key)) {
-      const loadPromise = (async () => {
-        if (rooms.has(key)) return;
-        const data = persistedRoom?.data
-          ? JSON.stringify(persistedRoom.data)
-          : undefined;
-        if (data) {
-          const room = new Room(io, key, data);
-          rooms.set(key, room);
-          console.log(
-            "loading room %s into memory on shard %s",
-            roomId,
-            config.SHARD,
-          );
-        }
-      })().finally(() => {
-        pendingRoomLoads.delete(key);
-      });
-      pendingRoomLoads.set(key, loadPromise);
-    }
-    await pendingRoomLoads.get(key);
+  if ((config.SHARD && shard !== Number(config.SHARD)) || rooms.has(key)) {
+    return next();
   }
-  next();
+
+  let load = pendingRoomLoads.get(key);
+  if (!load) {
+    load = postgres
+      .query<PersistentRoom & { lastUpdateTime: Date | null }>(
+        'SELECT data, "lastUpdateTime" FROM room WHERE "roomId" = $1',
+        [key],
+      )
+      .then(({ rows: [record] }) => {
+        if (!record || rooms.has(key)) {
+          return;
+        }
+        const data = record.data ? JSON.stringify(record.data) : undefined;
+        const room = new Room(io, key, data);
+        room.lastUpdateTime = record.lastUpdateTime ?? new Date();
+        room.dirty = false;
+        rooms.set(key, room);
+      })
+      .finally(() => pendingRoomLoads.delete(key));
+    pendingRoomLoads.set(key, load);
+  }
+  void load.then(
+    () => next(),
+    (error: Error) => {
+      console.warn("[loadRoom]", error.message);
+      next(new Error("Não foi possível carregar a sala."));
+    },
+  );
 });
 
 const rooms = new Map<string, Room>();
 const pendingRoomLoads = new Map<string, Promise<void>>();
+const reservedRoomNames = new Set<string>();
 const roomSlugPattern = /^[a-z0-9-]{3,80}$/;
 const proxyAllowedHostSuffixes = [
   ".ttvnw.net",
@@ -326,16 +327,33 @@ async function roomIdExists(name: string) {
   }
 }
 
-async function getAvailableRoomName(baseSlug: string) {
+async function reserveRoomName(baseSlug: string) {
   const safeBase = normalizeSlug(baseSlug) || makeRoomName(config.SHARD);
-  for (let i = 0; i < 300; i++) {
+  for (let i = 0; i < 305; i++) {
     const suffix = i === 0 ? "" : `-${i + 1}`;
-    const candidate = `/${safeBase}${suffix}`;
-    if (!(await roomIdExists(candidate))) {
+    const candidate =
+      i < 300 ? `/${safeBase}${suffix}` : `/${makeRoomName(config.SHARD)}`;
+    if (
+      !reservedRoomNames.has(candidate) &&
+      !(await roomIdExists(candidate)) &&
+      !reservedRoomNames.has(candidate) &&
+      !rooms.has(candidate)
+    ) {
+      reservedRoomNames.add(candidate);
       return candidate;
     }
   }
-  return "/" + makeRoomName(config.SHARD);
+  throw new Error("Não foi possível reservar o nome da sala.");
+}
+
+function removeRoomNamespace(room: Room) {
+  const key = room.roomId;
+  room.destroy();
+  const nsp = io.of(key);
+  nsp.removeAllListeners();
+  nsp.disconnectSockets(true);
+  // Socket.IO has no public API to remove a static namespace.
+  (io as any)._nsps?.delete(key);
 }
 
 const YOUTUBE_SURPRISE_CATEGORIES = {
@@ -653,10 +671,23 @@ type DirectWatchLinkResult = {
 };
 
 const WATCHMODE_DIRECT_TTL_MS = 30 * 60 * 1000;
+const WATCHMODE_DIRECT_MAX_ENTRIES = 256;
 const watchmodeDirectCache = new Map<
   string,
   { expiresAt: number; value: DirectWatchLinkResult | null }
 >();
+
+function rememberWatchmodeLink(key: string, value: DirectWatchLinkResult | null) {
+  if (watchmodeDirectCache.size >= WATCHMODE_DIRECT_MAX_ENTRIES) {
+    const oldest = watchmodeDirectCache.keys().next().value;
+    if (oldest) watchmodeDirectCache.delete(oldest);
+  }
+  watchmodeDirectCache.set(key, {
+    expiresAt: Date.now() + WATCHMODE_DIRECT_TTL_MS,
+    value,
+  });
+  return value;
+}
 
 function getWatchmodeBaseUrl() {
   return String(
@@ -758,15 +789,12 @@ async function resolveDirectWatchLink(params: {
   if (cached && cached.expiresAt > Date.now()) {
     return cached.value;
   }
+  watchmodeDirectCache.delete(cacheKey);
 
   const baseUrl = getWatchmodeBaseUrl();
   const titleId = await resolveWatchmodeTitleId(params.movieId, params.imdbId);
   if (!titleId) {
-    watchmodeDirectCache.set(cacheKey, {
-      expiresAt: Date.now() + WATCHMODE_DIRECT_TTL_MS,
-      value: null,
-    });
-    return null;
+    return rememberWatchmodeLink(cacheKey, null);
   }
 
   try {
@@ -786,7 +814,7 @@ async function resolveDirectWatchLink(params: {
       sources.find(
         (source) =>
           (!source.region || String(source.region).toUpperCase() === region) &&
-          source.web_url &&
+          source.web_url && parseHttpUrl(source.web_url) &&
           matchesWatchmodeProvider(
             params.catalogKey,
             String(source.name || ""),
@@ -799,17 +827,9 @@ async function resolveDirectWatchLink(params: {
           providerName: String(selected.name || params.tmdbProviderName),
         }
       : null;
-    watchmodeDirectCache.set(cacheKey, {
-      expiresAt: Date.now() + WATCHMODE_DIRECT_TTL_MS,
-      value: result,
-    });
-    return result;
+    return rememberWatchmodeLink(cacheKey, result);
   } catch {
-    watchmodeDirectCache.set(cacheKey, {
-      expiresAt: Date.now() + WATCHMODE_DIRECT_TTL_MS,
-      value: null,
-    });
-    return null;
+    return rememberWatchmodeLink(cacheKey, null);
   }
 }
 
@@ -935,6 +955,8 @@ app.use(
           "https://region1.google-analytics.com",
           "https://cdn.jsdelivr.net",
           "https://*.googleapis.com",
+          "https://*.redd.it",
+          ...mediaConnectOrigins,
           "ws:",
           "wss:",
         ],
@@ -969,6 +991,12 @@ app.use(bodyParser.raw({ type: "text/plain", limit: 1000000 }));
 
 app.get("/ping", (_req, res) => {
   res.json("pong");
+});
+
+app.get("/version", (_req, res) => {
+  const revision = process.env.RENDER_GIT_COMMIT || process.env.WEBCINE_REVISION;
+  res.set("Cache-Control", "no-store");
+  res.json({ revision: /^[\da-f]{40}$/i.test(revision ?? "") ? revision : null });
 });
 
 app.get("/webrtc/ice", (_req, res) => {
@@ -1298,7 +1326,9 @@ app.get("/surprise/movie/:id", async (req, res) => {
         })
       : null;
     const fallbackWatchLink =
-      typeof regionData?.link === "string" ? regionData.link : "";
+      typeof regionData?.link === "string" && parseHttpUrl(regionData.link)
+        ? regionData.link
+        : "";
     const watchLink = directWatchLink?.url || fallbackWatchLink;
     const watchLinkType: WatchLinkType = directWatchLink?.url
       ? "direct"
@@ -1336,6 +1366,12 @@ app.get("/surprise/movie/:id", async (req, res) => {
 });
 
 app.post("/createRoom", async (req, res) => {
+  if (config.DATABASE_URL && !postgres) {
+    res.status(503).json({ error: "room_storage_unavailable" });
+    return;
+  }
+  let name: string | undefined;
+  let newRoom: Room | undefined;
   try {
     const requestedSlug = normalizeSlug(req.body?.roomSlug);
     const displayName = normalizeDisplayName(req.body?.username);
@@ -1348,44 +1384,53 @@ app.post("/createRoom", async (req, res) => {
     const displaySlug = slugify(displayName);
     const baseRoomSlug =
       requestedSlug || (displaySlug ? `cinema-${displaySlug}` : "cinema-sala");
-    const name = await getAvailableRoomName(baseRoomSlug);
+    name = await reserveRoomName(baseRoomSlug);
 
     console.log("createRoom: ", name);
-    const newRoom = new Room(io, name);
+    newRoom = new Room(io, name);
+    const preload = typeof req.body?.video === "string" ? req.body.video.trim() : "";
+    if (
+      preload && preload.length <= 20000 && isAllowedRoomMedia(preload) &&
+      !/^(?:screenshare|fileshare):\/\//.test(preload)
+    ) {
+      redisCount("createRoomPreload");
+      newRoom.video = preload;
+      newRoom.paused = true;
+    }
+    if (Array.isArray(req.body?.playlist)) {
+      for (const item of req.body.playlist) {
+        if (typeof item === "string") {
+          await newRoom.playlistAdd(null, item);
+        }
+      }
+    }
+
     if (postgres) {
       const now = new Date();
       const roomObj = {
         roomId: newRoom.roomId,
+        data: newRoom.serialize(),
         lastUpdateTime: now,
         creationTime: now,
         roomTitle: effectiveRoomTitle,
         roomTitleColor: "#888888",
       };
-      try {
-        await insertObject(postgres, "room", roomObj);
-      } catch (e: any) {
-        redisCount("createRoomError");
-        console.warn("[createRoom db error]", e?.message ?? e);
-      }
-    }
-    const preload = (req.body?.video || "").slice(0, 20000);
-    if (preload) {
-      redisCount("createRoomPreload");
-      newRoom.video = preload;
-      newRoom.paused = true;
-      await newRoom.saveRoom();
-    }
-    const prePlaylist = Array.isArray(req.body?.playlist) && req.body?.playlist;
-    if (prePlaylist) {
-      for (let item of req.body.playlist) {
-        newRoom.playlistAdd(null, item);
-      }
+      await insertObject(postgres, "room", roomObj);
+      newRoom.dirty = false;
     }
     rooms.set(name, newRoom);
     res.json({ name });
   } catch (e: any) {
+    if (newRoom && !rooms.has(newRoom.roomId)) {
+      removeRoomNamespace(newRoom);
+    }
+    redisCount("createRoomError");
     console.error("[createRoom error]", e?.message ?? e);
     res.status(500).json({ error: "create_room_failed" });
+  } finally {
+    if (name) {
+      reservedRoomNames.delete(name);
+    }
   }
 });
 
@@ -1473,7 +1518,7 @@ app.get("/proxy/*splat", async (req, res) => {
       let repl = resp.data.replaceAll(re2, `$1?host=${host}`);
       // Mark this as a VOD
       repl += "#EXT-X-ENDLIST";
-      res.send(repl);
+      res.type("application/vnd.apple.mpegurl").send(repl);
     } else if (pathname.endsWith(".m3u8")) {
       // Stream
       // https://video-weaver.sea02.hls.ttvnw.net/v1/playlist/CrQEgv7Mz6nnsfJH3XtVQxeYXk8mViy1zNGWglcybvxZsI1rv3iLnjAnnqwCiVXCJ-DdD27J6RuFrLy7YUYwHUCKazIKICIupUCn9UXtaBYhBM5JIYqg9dz6NWYrCWU9HZJj2TGROv9mAOKuTR51YS82hdYL4PFZa3xxWXhgDsxXQHNDB03kY6S0aG0-EVva1xYrn5Ge6IAXRwug9QDGlb-ydtF3BtYppoTklVI7CVLySPPwbbt5Ow1JXdnKhLSwQEs4bh3BLwMnRBwUFI5nmE18BLYbkMOUivgYP5SSMgnGGlSkJO-iJNPWvepunEgyBUzB_7L-b1keTcV-Qak9IcWIITIWbRvmg6qB3ZSuWdcJgWKmdXdIn4qoRM4o16G1_0N_WRqPtMQFo0hmTlAVmHrzRArJQmaSgqAxZxRbFMd9RFeX6qjP9NtwguPbSeStdVbQxMNC34iavYUIxo8Ug812BHsG7J_kIlof2zkIqkEbP3oV3UkSByIo7xh9EEVargjaGDuQRt8zPQ6-fNBWJJe9F6IFu7lXBPIJ016lopyfcvTWjbLbBHsVkg6vG-3UISh0nud7KB5g5ipQePhtcFSI5hvjlfX1DAVHEpTWXkvlnL4wNqEqpBYL2btSXYeE1Cb-RAvrAT0s61usERcL2eI-S5aTcSO8_hxQ2afC7c9vlypOWgP6p6XNpViZHXmdXv4t-d68Z-MpLtSU7VbB3pRWnSswFFyA3W39ITic4lb97Djp3wHhGgz0Sy8aDb9r0tnphIYgASoJdXMtZWFzdC0yMKQG.m3u8
@@ -1492,7 +1537,7 @@ app.get("/proxy/*splat", async (req, res) => {
       //   `/proxy/v1/segment/$2?host=${edgehost}`,
       // );
       const repl = resp.data;
-      res.send(repl);
+      res.type("application/vnd.apple.mpegurl").send(repl);
     } else if (pathname.endsWith(".ts")) {
       // Segment
       const resp = await axios.get("https://" + host + pathname, {
@@ -1747,19 +1792,12 @@ async function saveRooms() {
             config.SHARD,
           );
           await room.saveRoom();
-          room.destroy();
-          // Unregister the namespace to avoid dupes on reload
-          // Use public API: remove all listeners before deleting the namespace
-          const nsp = io.of(key);
-          nsp.removeAllListeners();
-          nsp.sockets.forEach((s) => s.disconnect(true));
-          // Delete from the internal map using the public _nsps if available, with fallback
-          if ((io as any)._nsps?.has(key)) {
-            (io as any)._nsps.delete(key);
+          if (room.roster.length === 0 && (!postgres || !room.dirty)) {
+            removeRoomNamespace(room);
+            rooms.delete(key);
           }
-          rooms.delete(key);
           saveCount += 1;
-        } else if (room.roster.length && room.dirty) {
+        } else if (room.dirty && (postgres || room.roster.length)) {
           room.lastUpdateTime = new Date();
           await room.saveRoom();
           saveCount += 1;

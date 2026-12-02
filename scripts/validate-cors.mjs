@@ -9,6 +9,8 @@ const allowedOrigins =
   "https://webcinetv.com.br,https://www.webcinetv.com.br";
 const [allowedOrigin] = allowedOrigins.split(",").map((x) => x.trim());
 const blockedOrigin = "https://attacker.example";
+const mediaOrigin = "https://media.example.invalid";
+const revision = "0123456789012345678901234567890123456789";
 
 const server = spawn("node", ["server/server.ts"], {
   env: {
@@ -17,6 +19,9 @@ const server = spawn("node", ["server/server.ts"], {
     PORT: String(PORT),
     HOST,
     CORS_ALLOWED_ORIGINS: allowedOrigins,
+    MEDIA_CONNECT_ORIGINS: `${mediaOrigin}/playlist.m3u8,invalid-origin`,
+    RENDER_GIT_COMMIT: "",
+    WEBCINE_REVISION: revision,
     FIREBASE_ADMIN_SDK_CONFIG: "",
   },
   stdio: ["ignore", "pipe", "pipe"],
@@ -80,6 +85,16 @@ try {
     null,
     "Requests without Origin header must not receive Access-Control-Allow-Origin",
   );
+
+  const versionResponse = await fetch(`${baseUrl}/version`);
+  assert.equal(versionResponse.status, 200);
+  assert.deepEqual(await versionResponse.json(), { revision });
+  assert.equal(versionResponse.headers.get("cache-control"), "no-store");
+  const mediaSources = versionResponse.headers.get("content-security-policy")
+    ?.split(";").find((directive) => directive.trim().startsWith("connect-src "))
+    ?.split(/\s+/);
+  assert.ok(mediaSources?.includes(mediaOrigin));
+  assert.ok(!mediaSources?.includes("invalid-origin"));
 
   console.log("CORS check passed.");
 } catch (error) {

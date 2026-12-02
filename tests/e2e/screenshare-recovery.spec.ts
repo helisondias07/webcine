@@ -14,15 +14,22 @@ test.beforeEach(({ browserName }) => {
   );
 });
 
-async function installSyntheticScreenShare(page: Page) {
-  await page.addInitScript(() => {
+async function installSyntheticScreenShare(page: Page, delayedAudio = false) {
+  await page.addInitScript((delayAudio) => {
     const install = () => {
       const canvas = document.createElement("canvas");
       canvas.width = 640;
       canvas.height = 360;
       const context = canvas.getContext("2d");
       context?.fillRect(0, 0, canvas.width, canvas.height);
-      const videoStream = canvas.captureStream(15);
+      let frame = 0;
+      window.setInterval(() => {
+        if (context) {
+          context.fillStyle = `hsl(${++frame % 360} 50% 50%)`;
+          context.fillRect(0, 0, canvas.width, canvas.height);
+        }
+      }, 100);
+      const videoStream = canvas.captureStream(10);
       const audioContext = new AudioContext();
       const oscillator = audioContext.createOscillator();
       const destination = audioContext.createMediaStreamDestination();
@@ -30,7 +37,7 @@ async function installSyntheticScreenShare(page: Page) {
       oscillator.start();
       const stream = new MediaStream([
         ...videoStream.getVideoTracks(),
-        ...destination.stream.getAudioTracks(),
+        ...(delayAudio ? [] : destination.stream.getAudioTracks()),
       ]);
       Object.defineProperty(navigator.mediaDevices, "getDisplayMedia", {
         configurable: true,
@@ -39,14 +46,21 @@ async function installSyntheticScreenShare(page: Page) {
           return stream;
         },
       });
-      (window as any).__syntheticShare = { audioContext, oscillator, stream };
+      (window as any).__syntheticShare = {
+        addAudio() {
+          const track = destination.stream.getAudioTracks()[0];
+          stream.addTrack(track);
+          stream.dispatchEvent(new MediaStreamTrackEvent("addtrack", { track }));
+        },
+        stream,
+      };
     };
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", install, { once: true });
     } else {
       install();
     }
-  });
+  }, delayedAudio);
 }
 
 async function createRoom(page: Page) {
@@ -228,4 +242,101 @@ test("espectador mantém a faixa de áudio depois de vários F5", async ({
 
   await hostContext.close();
   await viewerContext.close();
+});
+
+test("tablet na sala antes da transmissão ativa o áudio que chega depois", async ({
+  browser,
+}) => {
+  const hostContext = await browser.newContext();
+  const viewerContext = await browser.newContext({
+    viewport: { width: 810, height: 1080 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  try {
+    const host = await hostContext.newPage();
+    const viewer = await viewerContext.newPage();
+    await prepareIdentity(host, "Host");
+    await installSyntheticScreenShare(host, true);
+    await prepareIdentity(viewer, "Tablet");
+    await viewer.addInitScript(() => {
+      const connections: RTCPeerConnection[] = [];
+      window.RTCPeerConnection = new Proxy(window.RTCPeerConnection, {
+        construct(target, args: ConstructorParameters<typeof RTCPeerConnection>) {
+          const connection = new target(...args);
+          connections.push(connection);
+          return connection;
+        },
+      });
+      (window as any).__readShareAudioSamples = async () => {
+        const connection = connections.find((pc) => pc.connectionState === "connected");
+        const stats = await connection?.getStats();
+        return Array.from(stats?.values() ?? [])
+          .filter((report) => report.type === "inbound-rtp" && report.kind === "audio")
+          .reduce((sum, report) => sum + (report.totalSamplesReceived ?? 0), 0);
+      };
+
+      // Playwright evaluations can count as an activation in Chromium. Model
+      // the browser policy explicitly so only a real tap unlocks this player.
+      let tappedSoundButton = false;
+      document.addEventListener("click", (event) => {
+        if (
+          event.isTrusted &&
+          event.target instanceof Element &&
+          event.target.closest("button")?.textContent?.trim() === "Ativar som"
+        ) {
+          tappedSoundButton = true;
+        }
+      }, { capture: true });
+      const play = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function () {
+        if (
+          this.id === "leftVideo" &&
+          this.srcObject instanceof MediaStream &&
+          this.srcObject.getAudioTracks().length &&
+          !this.muted &&
+          !tappedSoundButton
+        ) {
+          return Promise.reject(new DOMException("Gesture required", "NotAllowedError"));
+        }
+        return play.call(this);
+      };
+    });
+
+    const roomUrl = await createRoom(host);
+    await viewer.goto(roomUrl);
+    await expect
+      .poll(() => viewer.evaluate(() => window.watchparty?.socket?.connected))
+      .toBe(true);
+    await startSyntheticShare(host);
+    const readVideo = () =>
+      viewer.locator("#leftVideo").evaluate((video: HTMLVideoElement) => ({
+        playing: !video.paused,
+        audio: (video.srcObject as MediaStream | null)?.getAudioTracks().length ?? 0,
+        muted: video.muted,
+      }));
+    await expect.poll(readVideo).toMatchObject({ playing: true, audio: 0 });
+    const activateSound = viewer.getByRole("button", { name: "Ativar som" });
+    await expect(activateSound).toBeHidden();
+
+    await host.evaluate(() => (window as any).__syntheticShare.addAudio());
+    await expect(activateSound).toBeVisible();
+    await expect.poll(readVideo).toEqual({ playing: true, audio: 1, muted: true });
+    await viewer.locator("#leftVideo").evaluate((video: HTMLVideoElement) => {
+      (window as any).__streamBeforeTap = video.srcObject;
+    });
+    await activateSound.tap();
+    await expect(activateSound).toBeHidden();
+    await expect.poll(readVideo).toEqual({ playing: true, audio: 1, muted: false });
+    expect(
+      await viewer.locator("#leftVideo").evaluate(
+        (video: HTMLVideoElement) => video.srcObject === (window as any).__streamBeforeTap,
+      ),
+    ).toBe(true);
+    const readSamples = () => viewer.evaluate(() => (window as any).__readShareAudioSamples());
+    await expect.poll(readSamples).toBeGreaterThan(await readSamples());
+  } finally {
+    await hostContext.close();
+    await viewerContext.close();
+  }
 });

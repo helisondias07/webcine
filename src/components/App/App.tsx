@@ -36,6 +36,8 @@ import { FileShareModal } from "../Modal/FileShareModal";
 import { HTML } from "./HTML";
 import { YouTube } from "./YouTube";
 import styles from "./App.module.css";
+import { resolveRoomEntry } from "./roomEntry";
+import { waitForConvertedPlaylist } from "./convertedPlaylist";
 import config from "../../config";
 import { MetadataContext } from "../../MetadataContext";
 import ChatVideoCard from "../ChatVideoCard/ChatVideoCard";
@@ -223,6 +225,7 @@ interface AppState {
     playFn?: () => void;
   }[];
   overlayMsg: string;
+  roomSessionReplaced: boolean;
   isErrorAuth: boolean;
   settings: Settings;
   nonPlayableMedia: boolean;
@@ -329,6 +332,7 @@ export class App extends React.Component<AppProps, AppState> {
     connections: 0,
     fileSelection: [],
     overlayMsg: "",
+    roomSessionReplaced: false,
     isErrorAuth: false,
     settings: {},
     nonPlayableMedia: false,
@@ -401,7 +405,10 @@ export class App extends React.Component<AppProps, AppState> {
   suppressSeekPublishUntil = 0;
   youtubePauseTimer: number | undefined = undefined;
   playbackGestureTimer: number | undefined = undefined;
-  soundUnlockedMedia = "";
+  remoteSharePlayAttempt = 0;
+  roomEntryRequest?: AbortController;
+  activeConversion?: AbortController;
+  unmounted = false;
   youtubeStartByMe = false;
   youtubeStartUrl = "";
   youtubeStartTimer: number | undefined = undefined;
@@ -445,7 +452,6 @@ export class App extends React.Component<AppProps, AppState> {
   consumerConn?: RTCPeerConnection;
   remoteShareStream?: MediaStream;
   remoteShareAttachedIds = new Set<string>();
-  soundVerifyTimer: number | undefined = undefined;
   progressUpdater?: number;
   heartbeat: number | undefined = undefined;
   syncUpdater: number | undefined = undefined;
@@ -500,7 +506,8 @@ export class App extends React.Component<AppProps, AppState> {
 
   chatRef = React.createRef<Chat>();
 
-  async componentDidMount() {
+  componentDidMount() {
+    this.unmounted = false;
     document.addEventListener("fullscreenchange", this.onFullScreenChange);
     document.addEventListener("keydown", this.onKeydown);
     const leftVideo = document.getElementById(
@@ -530,12 +537,15 @@ export class App extends React.Component<AppProps, AppState> {
       10 * 60 * 1000,
     );
 
-    const canAutoplay = await testAutoplay();
-    this.setState({ isAutoPlayable: canAutoplay });
+    void testAutoplay().then((canAutoplay) => {
+      if (!this.unmounted && this.state.state === "starting") {
+        this.setState({ isAutoPlayable: canAutoplay });
+      }
+    });
     this.loadSettings();
     void this.loadTurnCredentials();
     this.loadYouTube();
-    this.init();
+    void this.init();
     this.rtcStatsUpdater = window.setInterval(
       () => void this.updateRtcHealth(),
       2000,
@@ -543,6 +553,10 @@ export class App extends React.Component<AppProps, AppState> {
   }
 
   componentWillUnmount() {
+    this.unmounted = true;
+    this.roomEntryRequest?.abort();
+    this.roomEntryRequest = undefined;
+    this.activeConversion?.abort();
     document.removeEventListener("fullscreenchange", this.onFullScreenChange);
     document.removeEventListener("keydown", this.onKeydown);
     const leftVideo = document.getElementById(
@@ -577,7 +591,6 @@ export class App extends React.Component<AppProps, AppState> {
     this.clearCountdownTimers();
     window.clearTimeout(this.errorMessageTimeout);
     window.clearTimeout(this.successMessageTimeout);
-    window.clearTimeout(this.soundVerifyTimer);
     window.clearTimeout(this.audioCheckTimer);
     releaseAdaptivePlayers({
       hls: window.watchparty.hls,
@@ -696,34 +709,57 @@ export class App extends React.Component<AppProps, AppState> {
   };
 
   init = async () => {
-    let roomId = "/" + this.props.urlRoomId;
-    // if a vanity name, resolve the url to a room id
-    if (this.props.vanity) {
-      const resp = await fetch(
-        serverPath + "/resolveRoom/" + this.props.vanity,
+    this.roomEntryRequest?.abort();
+    const controller = new AbortController();
+    this.roomEntryRequest = controller;
+    const timeout = window.setTimeout(() => controller.abort(), 10_000);
+    try {
+      const entry = await resolveRoomEntry(
+        serverPath,
+        this.props,
+        controller.signal,
       );
-      if (!resp.ok) {
-        this.setState({ overlayMsg: "Não foi possível carregar esta sala." });
+      if (this.roomEntryRequest !== controller) {
         return;
       }
-      const data = await resp.json();
-      if (!data?.roomId) {
-        this.setState({ overlayMsg: "Não foi possível carregar esta sala." });
+      if (!entry) {
+        this.setState({ overlayMsg: "Esta sala não foi encontrada." });
         return;
       }
-      roomId = data.roomId;
+      this.setState({ roomId: entry.roomId });
+      this.join(entry.roomId, entry.shard);
+    } catch {
+      if (this.roomEntryRequest === controller) {
+        this.setState({
+          overlayMsg: "Não foi possível carregar a sala. Verifique sua conexão.",
+        });
+      }
+    } finally {
+      window.clearTimeout(timeout);
+      if (this.roomEntryRequest === controller) {
+        this.roomEntryRequest = undefined;
+      }
     }
-    this.setState({ roomId }, () => {
-      this.join(roomId);
-    });
   };
 
-  join = async (roomId: string) => {
+  retryRoomEntry = () => {
+    this.setState({
+      state: "starting",
+      overlayMsg: "",
+      roomSessionReplaced: false,
+    });
+    if (this.socket) {
+      this.socket.disconnect().connect();
+    } else {
+      void this.init();
+    }
+  };
+
+  join = (roomId: string, shard: number | "") => {
     const password = getSavedPasswords()[roomId] ?? "";
-    const response = await fetch(serverPath + "/resolveShard" + roomId);
-    const shard = Number(await response.text()) || "";
     const socket = io(serverPath + roomId, {
       transports: ["websocket"],
+      forceNew: true,
       query: {
         clientId,
         shard,
@@ -741,6 +777,8 @@ export class App extends React.Component<AppProps, AppState> {
       this.setState({
         state: "connected",
         overlayMsg: "",
+        roomSessionReplaced: false,
+        isErrorAuth: false,
         errorMessage: "",
         successMessage: "",
         warningMessage: "",
@@ -757,14 +795,18 @@ export class App extends React.Component<AppProps, AppState> {
     socket.on("connect_error", (err: any) => {
       const message = String(err?.message ?? "");
       if (message === "Invalid namespace") {
-        if (this.state.state === "starting") {
-          this.setState({ overlayMsg: "Não foi possível carregar esta sala." });
-        }
+        this.setState({ overlayMsg: "Esta sala não foi encontrada." });
         return;
       }
-      console.error(err);
       if (message === "password") {
-        this.setState({ isErrorAuth: true });
+        this.setState({ isErrorAuth: true, overlayMsg: "" });
+      } else if (this.state.state === "starting" || !socket.active) {
+        this.setState({
+          overlayMsg:
+            !socket.active && message
+              ? message
+              : "Não foi possível conectar à sala. Verifique sua conexão.",
+        });
       } else if (message) {
         const reconnectNoise =
           /reconnect|reconect|transport close|xhr poll error|websocket error/i;
@@ -773,12 +815,20 @@ export class App extends React.Component<AppProps, AppState> {
         }
       }
     });
+    socket.on("SESSION:replaced", () => {
+      socket.disconnect();
+      this.activeConversion?.abort();
+      this.localPause();
+      void this.stopPublishingLocalStream();
+      this.setState({
+        roomSessionReplaced: true,
+        overlayMsg: "A sala foi aberta em outra aba.",
+      });
+    });
     socket.on("disconnect", (reason) => {
       if (reason === "io server disconnect") {
-        // Try to recover the socket silently to avoid UI overlap noise.
-        socket.connect();
+        this.setState({ overlayMsg: "A conexão com a sala foi encerrada." });
       }
-      // For other disconnect reasons, socket.io auto-reconnect handles recovery.
     });
     socket.on("errorMessage", (err: string) => {
       this.setState({ errorMessage: err });
@@ -795,6 +845,7 @@ export class App extends React.Component<AppProps, AppState> {
       }, 3000);
     });
     socket.on("kicked", () => {
+      socket.disconnect();
       window.location.assign("/");
     });
     socket.on("REC:play", () => {
@@ -882,7 +933,6 @@ export class App extends React.Component<AppProps, AppState> {
           soundPromptMedia: "",
         },
         async () => {
-          this.soundUnlockedMedia = "";
           const leftVideo = this.HTMLInterface.getVideoEl();
 
           releaseAdaptivePlayers({
@@ -925,10 +975,10 @@ export class App extends React.Component<AppProps, AppState> {
               });
               return;
             }
-            if (this.playingScreenShare() || this.playingFileShare()) {
-              await this.setupRTCConnections();
+            if (leftVideo && !this.localStreamToPublish) {
+              leftVideo.muted = false;
             }
-            this.armShareSoundPrompt();
+            await this.setupRTCConnections();
             return;
           }
           if (this.usingYoutube() && !this.YouTubeInterface.isReady()) {
@@ -939,6 +989,13 @@ export class App extends React.Component<AppProps, AppState> {
           }
           const src = data.video;
           const time = data.videoTS;
+          const isCurrentMedia = () =>
+            !this.unmounted && this.state.roomMedia === currentMedia;
+          const onAdaptivePlaybackError = () => {
+            if (isCurrentMedia()) {
+              this.setState({ loading: false, nonPlayableMedia: true });
+            }
+          };
           if (isMagnet(src)) {
             if (!config.VITE_ENABLE_WEBTORRENT) {
               this.setState({
@@ -1026,36 +1083,56 @@ export class App extends React.Component<AppProps, AppState> {
               }
             });
           } else if (isDash(src)) {
-            if (!window.watchparty.dash) {
+            try {
               const Dash = await import("dashjs");
-              window.watchparty.dash = Dash.MediaPlayer().create();
-              window.watchparty.dash.on("streamInitialized", (_e: any) => {
-                // for a live stream:
-                // html.currenttime is time since stream start
-                // html.duration is infinite
-                // player.duration is the seekable range
-                const isLiveStream = this.Player().getDuration() >= Infinity;
-                debugLog("DASH stream initialized: isLive %s", isLiveStream);
-                this.setState({
-                  isLiveStream,
-                });
+              if (!isCurrentMedia()) {
+                return;
+              }
+              const dash = Dash.MediaPlayer().create();
+              window.watchparty.dash = dash;
+              dash.on(Dash.MediaPlayer.events.STREAM_INITIALIZED, () => {
+                if (isCurrentMedia()) {
+                  this.setState({ isLiveStream: this.Player().getDuration() >= Infinity });
+                }
               });
+              dash.on(Dash.MediaPlayer.events.ERROR, () => {
+                if (window.watchparty.dash === dash) {
+                  onAdaptivePlaybackError();
+                }
+              });
+              dash.initialize(leftVideo, src);
+            } catch {
+              onAdaptivePlaybackError();
+              return;
             }
-            window.watchparty.dash.initialize(leftVideo, src);
           } else if (isHls(src) && window.MediaSource) {
-            // Prefer using hls.js if MediaSource Extensions are supported
-            // otherwise fallback to native HLS support using video tag (i.e. iPhones)
-            if (!window.watchparty.hls) {
+            try {
               const Hls = (await import("hls.js")).default;
-              window.watchparty.hls = new Hls();
-              window.watchparty.hls.on(Hls.Events.LEVEL_LOADED, (_, data) => {
-                const isLiveStream = data.details.live;
-                this.setState({ isLiveStream });
-                debugLog("HLS level loaded: isLive %s", isLiveStream);
-              });
+              if (!isCurrentMedia()) {
+                return;
+              }
+              if (Hls.isSupported()) {
+                const hls = new Hls();
+                window.watchparty.hls = hls;
+                hls.on(Hls.Events.LEVEL_LOADED, (_, data) => {
+                  if (isCurrentMedia()) {
+                    this.setState({ isLiveStream: data.details.live });
+                  }
+                });
+                hls.on(Hls.Events.ERROR, (_, data) => {
+                  if (data.fatal && window.watchparty.hls === hls) {
+                    onAdaptivePlaybackError();
+                  }
+                });
+                hls.loadSource(src);
+                hls.attachMedia(leftVideo);
+              } else {
+                await this.HTMLInterface.setSrcAndTime(src, time);
+              }
+            } catch {
+              onAdaptivePlaybackError();
+              return;
             }
-            window.watchparty.hls.loadSource(src);
-            window.watchparty.hls.attachMedia(leftVideo);
           }
           // else if (isMpegTs(src)) {
           //   const mpegts = (await import('mpegts.js')).default;
@@ -1090,6 +1167,9 @@ export class App extends React.Component<AppProps, AppState> {
           leftVideo?.addEventListener(
             "canplay",
             () => {
+              if (!isCurrentMedia()) {
+                return;
+              }
               this.setLoadingFalse();
               // Use the host timestamp on first canplay. tsMap can still be
               // empty for a late joiner, which used to leave HTTP files at 0.
@@ -1319,6 +1399,7 @@ export class App extends React.Component<AppProps, AppState> {
     window.clearInterval(this.syncUpdater);
     this.syncUpdater = window.setInterval(() => {
       if (
+        !this.socket.connected ||
         !this.state.roomMedia ||
         document.visibilityState !== "visible" ||
         this.state.participants.length < 2
@@ -1567,88 +1648,126 @@ export class App extends React.Component<AppProps, AppState> {
       });
       return;
     }
-    let stream = new ReadableStream();
-    let file: File;
-    if (!sourceUrl) {
-      const files = await openFileSelector();
-      if (!files || files.length === 0) {
-        return;
-      }
-      file = files[0];
-      // Start uploading stream
-      stream = file.stream();
+    const file = sourceUrl ? undefined : (await openFileSelector())?.[0];
+    if (this.unmounted || (!sourceUrl && !file)) {
+      return;
     }
-    const uuid = createUuid();
-    // const convertPath = "https://your-converter-host:5001";
-    let convertUrl = convertPath + "/" + uuid + ".m3u8";
-    convertUrl += sourceUrl ? "?url=" + encodeURIComponent(sourceUrl) : "";
-    // Wait for the playlist to get generated
-    const poll = async () => {
-      let ok = false;
-      let i = 0;
-      while (!ok && i < 30) {
-        await new Promise((resolve) => setTimeout(resolve, 2000));
-        const resp = await fetch(convertUrl);
-        ok = resp.ok;
-        i += 1;
-      }
-      // Same URL but GET
-      this.roomSetMedia(convertUrl);
-    };
-    poll().catch((e) => {
-      console.error("[poll] Falha ao aguardar playlist:", e);
-    });
-    const reader = stream.getReader();
+    const convertUrl = `${convertPath}/${createUuid()}.m3u8${
+      sourceUrl ? `?url=${encodeURIComponent(sourceUrl)}` : ""
+    }`;
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(convertUrl.replace(/^http/, "ws"));
+    } catch {
+      this.showWarningMessage("Não foi possível iniciar o conversor.", 8_000);
+      return;
+    }
+    const mediaAtStart = this.state.roomMedia;
+    const controller = new AbortController();
+    this.activeConversion?.abort();
+    this.activeConversion = controller;
+    this.setState({ uploadController: controller });
+    const reader = file?.stream().getReader();
     const start = Date.now();
     let bytes = 0;
-    const ws = new WebSocket(convertUrl.replace("http", "ws"));
-    ws.onmessage = async (_ev) => {
+    let uploaded = !reader;
+    let playlistReady = false;
+
+    const finish = () => {
+      window.clearTimeout(deadline);
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      if (ws.readyState < WebSocket.CLOSING) {
+        ws.close();
+      }
+      if (this.activeConversion === controller) {
+        this.activeConversion = undefined;
+        if (!this.unmounted) {
+          this.setState({
+            uploadController: undefined,
+            downloaded: 0,
+            total: 0,
+            speed: 0,
+            connections: 0,
+          });
+        }
+      }
+    };
+    const fail = (message: string) => {
+      if (this.activeConversion === controller && !controller.signal.aborted) {
+        this.showWarningMessage(message, 8_000);
+        controller.abort();
+      }
+    };
+    const deadline = window.setTimeout(
+      () => fail("A conversão demorou demais. Tente novamente."),
+      60_000,
+    );
+    controller.signal.addEventListener(
+      "abort",
+      () => {
+        void reader?.cancel().catch(() => undefined);
+        finish();
+      },
+      { once: true },
+    );
+
+    ws.onmessage = async () => {
+      if (controller.signal.aborted) {
+        return;
+      }
+      if (!reader) {
+        ws.close();
+        return;
+      }
       try {
-        // Server sends a message whenever it wants next chunk
         const { done, value } = await reader.read();
+        if (controller.signal.aborted) {
+          return;
+        }
         if (value) {
           ws.send(value);
         }
         if (done) {
+          uploaded = true;
           ws.close();
+          if (playlistReady) {
+            finish();
+            return;
+          }
         }
-        const end = Date.now();
         bytes += value?.length ?? 0;
         this.setState({
           downloaded: bytes,
-          total: file?.size,
-          speed: done ? 0 : bytes / ((end - start) / 1000),
+          total: file?.size ?? 0,
+          speed: done ? 0 : bytes / (Math.max(1, Date.now() - start) / 1000),
           connections: 1,
         });
-      } catch (e) {
-        console.error("[ws.onmessage] Erro ao ler chunk:", e);
-        ws.close();
+      } catch {
+        fail("Não foi possível enviar o arquivo ao conversor. Tente novamente.");
       }
     };
-    ws.onerror = (ev) => {
-      console.error("[ws] Erro na conexão WebSocket de conversão:", ev);
-      this.setState({
-        errorMessage: "Erro na conexão de upload. Tente novamente.",
-      });
-    };
+    ws.onerror = () => fail("A conexão com o conversor falhou. Tente novamente.");
     ws.onclose = () => {
-      this.setState({ uploadController: undefined });
+      if (!uploaded) {
+        fail("O envio do arquivo foi interrompido. Tente novamente.");
+      }
     };
-    const controller = new AbortController();
-    controller.signal.onabort = (_ev) => {
-      ws.close();
-    };
-    this.setState({
-      uploadController: controller,
-    });
-    // Note: If using fetch we can't read the response until the request completes
-    // await fetch(convertUrl, {
-    //   method: 'POST',
-    //   body: stream,
-    //   signal: this.state.uploadController?.signal,
-    //   //@ts-expect-error
-    //   duplex: 'half',
-    // });
+
+    playlistReady = await waitForConvertedPlaylist(convertUrl, controller.signal);
+    if (!playlistReady) {
+      return;
+    }
+    window.clearTimeout(deadline);
+    if (this.state.roomMedia !== mediaAtStart) {
+      controller.abort();
+      return;
+    }
+    this.roomSetMedia(convertUrl);
+    if (uploaded) {
+      finish();
+    }
   };
 
   startFileShare = async (useMediaSoup: boolean) => {
@@ -3099,7 +3218,7 @@ export class App extends React.Component<AppProps, AppState> {
     }
     pc.ontrack = (event: RTCTrackEvent) => {
       const leftVideo = this.HTMLInterface.getVideoEl();
-      if (!leftVideo) {
+      if (!leftVideo || this.consumerConn !== pc) {
         return;
       }
       const tracks = collectRemoteShareTracks(
@@ -3118,26 +3237,13 @@ export class App extends React.Component<AppProps, AppState> {
       if (event.track.kind === "audio" && this.state.shareAudioMissing) {
         this.setState({ shareAudioMissing: false });
       }
-      const startRemoteTrack = () => {
-        if (
-          event.track.kind === "audio" &&
-          navigator.maxTouchPoints > 0 &&
-          !navigator.userActivation?.hasBeenActive &&
-          this.soundUnlockedMedia !== this.state.roomMedia
-        ) {
-          // Touch browsers frequently accept a remote track but block its
-          // audio until a real tap. Surface the existing activation control
-          // immediately instead of leaving a silent, apparently-playing feed.
-          this.localSetMute(true);
-          this.armShareSoundPrompt();
+      event.track.onunmute = () => {
+        if (this.consumerConn === pc && leftVideo.paused) {
+          void this.localPlay();
         }
-        // Always call play() again, even if the element already plays: a
-        // reattached srcObject pauses it, and a late audio track needs it.
-        // localPlay re-shows "Ativar som" when the browser refuses.
-        void this.localPlay();
       };
-      event.track.onunmute = startRemoteTrack;
-      startRemoteTrack();
+      // A fresh srcObject needs its own play attempt, including after late audio.
+      void this.localPlay();
     };
     return pc;
   };
@@ -3202,40 +3308,25 @@ export class App extends React.Component<AppProps, AppState> {
     }
   };
 
-  // After "Ativar som"/"Recuperar som": if audio tracks exist but playback
-  // still looks stalled, reattach a fresh stream and play once more.
+  // After a tap, check that the peer is still sending audio samples.
   verifyRemoteShareAudio = async () => {
+    const pc = this.consumerConn;
     const video = this.HTMLInterface.getVideoEl();
     const stream = video?.srcObject as MediaStream | null;
     const hasLiveAudio = stream
       ?.getAudioTracks()
       .some((track) => track.readyState === "live");
-    if (!video || !stream || !hasLiveAudio || video.muted) {
+    if (!pc || !video || !stream || !hasLiveAudio || video.muted) {
       return;
     }
     const before = await this.getInboundAudioSamples();
     await new Promise((resolve) => window.setTimeout(resolve, 1_200));
-    if (video.srcObject !== stream || video.muted) {
-      return;
-    }
     const after = await this.getInboundAudioSamples();
-    if (!remoteAudioLooksStalled(video.paused, before, after)) {
+    if (this.consumerConn !== pc || video.srcObject !== stream || video.muted) {
       return;
     }
-    debugLog("[share-audio] audio looks stalled, reattaching once");
-    this.attachRemoteShareStream(
-      collectRemoteShareTracks(stream.getTracks(), undefined),
-    );
-    try {
-      await video.play();
-    } catch (e: any) {
-      console.warn("[share-audio] retry play failed", e?.name);
-      if (e?.name === "NotAllowedError") {
-        this.localSetMute(true);
-        this.setState({ isAutoPlayable: false });
-        void video.play().catch(() => undefined);
-        return;
-      }
+    if (!remoteAudioLooksStalled(false, before, after)) {
+      return;
     }
     // A fresh srcObject cannot revive a sender that stopped after F5.
     // Ask the sharer to open a new connection for us.
@@ -3574,20 +3665,22 @@ export class App extends React.Component<AppProps, AppState> {
   };
 
   localPlay = async (attempt = 0) => {
-    if (!this.state.roomMedia) {
+    const media = this.state.roomMedia;
+    if (!media) {
+      return;
+    }
+    if (this.isRemoteShareViewer()) {
+      this.playRemoteShare();
       return;
     }
     const canAutoplay = this.state.isAutoPlayable || (await testAutoplay());
     this.setState(
       { roomPaused: false, isAutoPlayable: canAutoplay },
       async () => {
-        const remoteShareUnlocked =
-          this.soundUnlockedMedia === this.state.roomMedia &&
-          this.isRemoteShareViewer();
-        if (remoteShareUnlocked) {
-          this.localSetMute(false);
-          this.localSetVolume(1);
-        } else if (
+        if (this.state.roomMedia !== media) {
+          return;
+        }
+        if (
           !this.state.isAutoPlayable ||
           (this.localStreamToPublish && !this.isLocalStreamAFile)
         ) {
@@ -3610,12 +3703,8 @@ export class App extends React.Component<AppProps, AppState> {
               e?.name === "AbortError") &&
             !this.Player().isMuted()
           ) {
-            // Tablets commonly block the first unmuted play. Start the stream
-            // muted so video/tracks remain connected, then show the explicit
-            // "Ativar som" action which supplies the required user gesture.
             this.localSetMute(true);
             this.setState({ isAutoPlayable: false });
-            this.armShareSoundPrompt();
             try {
               await this.Player().playVideo();
               return;
@@ -3633,6 +3722,7 @@ export class App extends React.Component<AppProps, AppState> {
   };
 
   localPause = () => {
+    this.remoteSharePlayAttempt += 1;
     this.setState({ roomPaused: true }, async () => {
       this.Player().pauseVideo();
     });
@@ -3648,49 +3738,71 @@ export class App extends React.Component<AppProps, AppState> {
     this.refreshControls();
   };
 
-  // Must run from a user gesture (tap): unmutes and starts playback in this
-  // same turn. Waiting on setState drops the gesture and tablets stay silent.
-  activateSound = () => {
+  playRemoteShare = (activateSound = false, retryAbort = true) => {
+    const video = this.HTMLInterface.getVideoEl();
+    const stream = this.remoteShareStream;
     const media = this.state.roomMedia;
-    const isOwnShare = Boolean(
-      this.localStreamToPublish && !this.isLocalStreamAFile,
+    if (!video || !stream || video.srcObject !== stream) {
+      return;
+    }
+    const hasAudio = stream.getAudioTracks().some(
+      (track) => track.readyState === "live",
     );
-    if (!isOwnShare && this.isRemoteShareViewer()) {
-      this.soundUnlockedMedia = media;
-      const video = this.HTMLInterface.getVideoEl();
-      const current =
-        (video?.srcObject as MediaStream | null) ?? this.remoteShareStream;
-      if (current) {
-        this.attachRemoteShareStream(
-          collectRemoteShareTracks(current.getTracks(), undefined),
-        );
-      }
-      if (!video) {
+    if (activateSound) {
+      if (!hasAudio) {
         return;
       }
       video.muted = false;
-      video.volume = 1;
-      const playPromise = video.play();
-      this.setState({
-        isAutoPlayable: true,
-        soundPromptMedia: "",
-        roomPaused: false,
-      });
-      void playPromise
-        ?.then(() => {
-          window.clearTimeout(this.soundVerifyTimer);
-          this.soundVerifyTimer = window.setTimeout(
-            () => void this.verifyRemoteShareAudio(),
-            300,
-          );
-        })
-        .catch(() => {
-          video.muted = true;
-          this.soundUnlockedMedia = "";
-          this.setState({ isAutoPlayable: false, soundPromptMedia: media });
-          void video.play().catch(() => undefined);
-          this.showWarningMessage("Toque novamente para ativar o som.", 4000);
+      if (video.volume === 0) {
+        video.volume = 1;
+      }
+    }
+    const attempt = ++this.remoteSharePlayAttempt;
+    const isCurrent = () =>
+      attempt === this.remoteSharePlayAttempt &&
+      this.state.roomMedia === media &&
+      this.remoteShareStream === stream &&
+      video.srcObject === stream;
+
+    // Call play synchronously on the real stream so a tap carries its activation.
+    void video.play().then(
+      () => {
+        if (!isCurrent()) {
+          return;
+        }
+        this.setState({
+          roomPaused: false,
+          soundPromptMedia:
+            hasAudio && video.muted ? this.state.soundPromptMedia : "",
         });
+        if (activateSound && !video.muted) {
+          void this.verifyRemoteShareAudio();
+        }
+      },
+      (error: DOMException) => {
+        if (!isCurrent()) {
+          return;
+        }
+        if (error.name === "AbortError" && retryAbort) {
+          this.playRemoteShare(activateSound, false);
+        } else if (
+          error.name === "NotAllowedError" &&
+          hasAudio &&
+          !video.muted
+        ) {
+          video.muted = true;
+          this.setState({ soundPromptMedia: media });
+          this.playRemoteShare(false, false);
+        } else if (error.name !== "AbortError") {
+          console.warn("[share-audio] playback failed", error);
+        }
+      },
+    );
+  };
+
+  activateSound = () => {
+    if (this.isRemoteShareViewer()) {
+      this.playRemoteShare(true);
       return;
     }
     if (this.usingYoutube()) {
@@ -3746,20 +3858,6 @@ export class App extends React.Component<AppProps, AppState> {
       void video.play().catch(() => undefined);
       this.showWarningMessage("Toque novamente para ativar o som.", 4000);
     });
-  };
-
-  armShareSoundPrompt = () => {
-    const media = this.state.roomMedia;
-    if (!media || (!this.playingScreenShare() && !this.playingFileShare())) {
-      return;
-    }
-    if (this.localStreamToPublish) {
-      return;
-    }
-    if (this.soundUnlockedMedia === media || this.state.soundPromptMedia === media) {
-      return;
-    }
-    this.setState({ soundPromptMedia: media });
   };
 
   publishSeek = (time: number) => {
@@ -3877,7 +3975,10 @@ export class App extends React.Component<AppProps, AppState> {
     this.refreshControls();
   };
 
-  onKeydown = (e: any) => {
+  onKeydown = (e: KeyboardEvent) => {
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || !this.state.roomMedia) {
+      return;
+    }
     if (!document.activeElement || document.activeElement.tagName === "BODY") {
       if (e.key === " ") {
         e.preventDefault();
@@ -3904,54 +4005,52 @@ export class App extends React.Component<AppProps, AppState> {
         (document.getElementById("watchPlayerShell") as HTMLElement) ??
         this.Player().getVideoEl();
     }
-    if (
-      !container.requestFullscreen &&
-      //@ts-expect-error
-      container.webkitEnterFullScreen
-    ) {
-      // e.g. iPhone doesn't allow requestFullscreen
-      //@ts-expect-error
-      container.webkitEnterFullscreen();
-      return;
-    }
-    if (!document.fullscreenElement) {
-      // not currently in fullscreen
-      await container.requestFullscreen();
-      if (isMobile()) {
-        const orientationApi = (
-          screen as Screen & {
-            orientation?: {
-              lock?: (
-                orientation:
-                  | "any"
-                  | "natural"
-                  | "landscape"
-                  | "portrait"
-                  | "portrait-primary"
-                  | "portrait-secondary"
-                  | "landscape-primary"
-                  | "landscape-secondary",
-              ) => Promise<void>;
-            };
-          }
-        ).orientation;
-        try {
-          await orientationApi?.lock?.("landscape");
-        } catch {
-          // Some mobile browsers ignore orientation lock requests.
+    const video = this.HTMLInterface.getVideoEl() as
+      | (HTMLVideoElement & { webkitEnterFullscreen?: () => void })
+      | null;
+    try {
+      if (document.fullscreenElement) {
+        const sameContainer = document.fullscreenElement === container;
+        await document.exitFullscreen();
+        if (sameContainer) {
+          return;
         }
       }
-    } else {
-      // e.g. switching from video fullscreen to theater mode
-      const bChangeElements = document.fullscreenElement !== container;
-      await document.exitFullscreen();
-      if (bChangeElements) {
+      if (typeof container?.requestFullscreen === "function") {
         await container.requestFullscreen();
+      } else if (this.usingNative() && typeof video?.webkitEnterFullscreen === "function") {
+        // iOS offers fullscreen on the video itself, rather than its container.
+        video.webkitEnterFullscreen();
+        return;
+      } else {
+        this.showWarningMessage("Tela cheia indisponível neste navegador.");
+        return;
+      }
+    } catch {
+      this.showWarningMessage("Não foi possível abrir a tela cheia.");
+      return;
+    }
+
+    if (isMobile()) {
+      const orientation = screen.orientation as ScreenOrientation & {
+        lock?: (direction: "landscape") => Promise<void>;
+      };
+      try {
+        await orientation?.lock?.("landscape");
+      } catch {
+        // Some mobile browsers ignore orientation lock requests.
       }
     }
   };
 
   localToggleMute = () => {
+    if (
+      this.isRemoteShareViewer() &&
+      this.state.soundPromptMedia === this.state.roomMedia
+    ) {
+      this.activateSound();
+      return;
+    }
     this.localSetMute(!this.Player().isMuted());
   };
 
@@ -4424,12 +4523,20 @@ export class App extends React.Component<AppProps, AppState> {
             onPlayTogether={(url) => this.roomSetMedia(url)}
           />
         )}
-        {this.state.state === "starting" && (
-          <Overlay className={styles.flexCenter}>
-            <Title order={2}>Carregando...</Title>
-          </Overlay>
+        {this.state.state === "starting" &&
+          !this.state.overlayMsg &&
+          !this.state.isErrorAuth && (
+            <Overlay className={styles.flexCenter} role="status">
+              <Title order={2}>Carregando...</Title>
+            </Overlay>
+          )}
+        {this.state.overlayMsg && (
+          <ErrorModal
+            error={this.state.overlayMsg}
+            onRetry={this.retryRoomEntry}
+            retryLabel={this.state.roomSessionReplaced ? "Usar esta aba" : undefined}
+          />
         )}
-        {this.state.overlayMsg && <ErrorModal error={this.state.overlayMsg} />}
         {this.state.isErrorAuth && <PasswordModal roomId={this.state.roomId} />}
         <SettingsModal
           modalOpen={this.state.settingsModalOpen}
@@ -4864,10 +4971,9 @@ export class App extends React.Component<AppProps, AppState> {
                             this.state.nonPlayableMedia && (
                               <Alert
                                 color="red"
-                                title="Esse link não parece um arquivo de mídia"
+                                title="Não foi possível reproduzir este vídeo"
                               >
-                                Use um link direto de mídia (MP4, M3U8, YouTube)
-                                ou compartilhe tela.
+                                Confira o link, tente outro vídeo ou compartilhe a tela.
                               </Alert>
                             )}
                         </div>
@@ -4899,6 +5005,16 @@ export class App extends React.Component<AppProps, AppState> {
                       }}
                       id="leftVideo"
                       onEnded={(e) => this.onVideoEnded(e.currentTarget.src)}
+                      onError={(e) => {
+                        const video = e.currentTarget;
+                        if (
+                          this.usingNative() && this.state.roomMedia &&
+                          video.getAttribute("src") && video.error &&
+                          video.error.code !== MediaError.MEDIA_ERR_ABORTED
+                        ) {
+                          this.setState({ loading: false, nonPlayableMedia: true });
+                        }
+                      }}
                       playsInline
                       onClick={this.roomTogglePlay}
                     ></video>

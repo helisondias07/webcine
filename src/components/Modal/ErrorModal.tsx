@@ -3,7 +3,15 @@ import { Modal, Button } from "@mantine/core";
 import { IconCirclePlusFilled, IconHome } from "@tabler/icons-react";
 import styles from "./ErrorModal.module.css";
 
-export const ErrorModal = ({ error }: { error: string }) => {
+export const ErrorModal = ({
+  error,
+  onRetry,
+  retryLabel = "Tentar novamente",
+}: {
+  error: string;
+  onRetry?: () => void;
+  retryLabel?: string;
+}) => {
   return (
     <Modal
       opened
@@ -20,9 +28,20 @@ export const ErrorModal = ({ error }: { error: string }) => {
       }}
     >
       <div className={styles.actions}>
+        {onRetry && (
+          <Button
+            size="md"
+            className={styles.actionButton}
+            color="webgold"
+            onClick={onRetry}
+          >
+            {retryLabel}
+          </Button>
+        )}
         <Button
           size="md"
           className={styles.actionButton}
+          variant={onRetry ? "light" : "filled"}
           color="webgold"
           onClick={() => {
             window.location.assign("/create");
@@ -41,7 +60,7 @@ export const ErrorModal = ({ error }: { error: string }) => {
           }}
           leftSection={<IconHome />}
         >
-          Ir para inicio
+          Ir para o início
         </Button>
       </div>
     </Modal>

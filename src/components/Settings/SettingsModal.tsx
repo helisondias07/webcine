@@ -364,7 +364,12 @@ export const SettingsModal = ({
             disabled={false}
             content={
               <div style={{ display: "flex", gap: "14px" }}>
-                <ActionIcon color="red" size="lg" onClick={() => clearChat()}>
+                <ActionIcon
+                  color="red"
+                  size="lg"
+                  aria-label="Limpar chat"
+                  onClick={() => clearChat()}
+                >
                   <IconTrash />
                 </ActionIcon>
                 <div>
@@ -455,7 +460,7 @@ export const SettingsModal = ({
                         </React.Fragment>
                       </Popover.Dropdown>
                       <Popover.Target>
-                        <ActionIcon color={roomTitleColorInput}>
+                        <ActionIcon color={roomTitleColorInput} aria-label="Alterar cor do título da sala">
                           <IconPaintFilled size={16} />
                         </ActionIcon>
                       </Popover.Target>

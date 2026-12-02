@@ -163,6 +163,7 @@ export const Controls = (props: ControlsProps) => {
       <div className={styles.volumeSlider}>
         <Slider
           value={volume}
+          thumbLabel="Volume"
           disabled={muted}
           min={0}
           max={1}
@@ -313,11 +314,15 @@ export const Controls = (props: ControlsProps) => {
           ▶ Contagem regressiva
         </button>
       )}
-      <IconMaximize
+      <button
+        type="button"
         onClick={() => localFullScreen(true)}
         className={styles.action}
+        aria-label="Tela cheia"
         title="Tela cheia"
-      />
+      >
+        <IconMaximize aria-hidden="true" />
+      </button>
     </div>
   );
 };

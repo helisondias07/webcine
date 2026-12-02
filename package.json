@@ -16,6 +16,7 @@
     "prerender": "node scripts/prerender-public.mjs",
     "test:cors": "node scripts/validate-cors.mjs",
     "test:unit": "vitest run --dir src",
+    "test:server": "node --test \"tests/server/*.test.ts\"",
     "test:e2e": "playwright test",
     "test:e2e:ci": "playwright test --project=desktop-chromium --project=mobile-320 --project=mobile-390",
     "test:e2e:webkit": "playwright test --project=tablet-webkit",
@@ -56,6 +57,9 @@
       "path-to-regexp": "^8.4.2"
     },
     "fast-xml-parser": "^5.8.0",
+    "react-linkify": {
+      "linkify-it": "^5.0.2"
+    },
     "ws": "^8.21.0",
     "qs": "^6.15.2",
     "follow-redirects": "^1.16.0",

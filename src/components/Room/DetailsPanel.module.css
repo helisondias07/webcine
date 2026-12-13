@@ -1,0 +1,81 @@
+.wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.section {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-soft, rgba(255, 255, 255, 0.12));
+  background: color-mix(in srgb, var(--bg-surface-soft, #14171b) 80%, transparent);
+}
+
+.section[data-tone="warn"] {
+  border-color: color-mix(in srgb, var(--accent-warm, #e0a82e) 55%, transparent);
+}
+
+.header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.title {
+  margin: 0;
+  font-family: "Sora", "Outfit", sans-serif;
+  font-size: 0.95rem;
+  font-weight: 700;
+}
+
+.status {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-muted, #9fa3aa);
+}
+
+[data-tone="warn"] .status {
+  color: var(--accent-warm, #e0a82e);
+}
+
+.rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+}
+
+.row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 0.88rem;
+}
+
+.row dt {
+  color: var(--text-muted, #9fa3aa);
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.row dd {
+  margin: 0;
+  text-align: right;
+  font-weight: 600;
+  color: var(--text-main, #f4f1ea);
+  overflow-wrap: anywhere;
+}
+
+.note {
+  margin: 10px 0 0;
+  font-size: 0.82rem;
+  line-height: 1.4;
+  color: var(--text-muted, #9fa3aa);
+}
+
+[data-tone="warn"] .note {
+  color: var(--accent-warm, #e0a82e);
+}

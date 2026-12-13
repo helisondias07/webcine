@@ -5,6 +5,7 @@ import {
   remoteAudioLooksStalled,
   shareAudioNeedsResync,
   shareVideoNeedsResync,
+  sumInboundAudioCounters,
 } from "./remoteStream";
 
 const track = (
@@ -133,6 +134,27 @@ describe("shareAudioNeedsResync", () => {
       }),
     ).toBe("ok");
   });
+
+  it("waits instead of reporting healthy when statistics are unavailable", () => {
+    expect(
+      shareAudioNeedsResync({
+        hasLiveVideo: true,
+        hasLiveAudio: true,
+        paused: false,
+        samplesBefore: undefined,
+        samplesAfter: undefined,
+      }),
+    ).toBe("wait");
+    expect(
+      shareAudioNeedsResync({
+        hasLiveVideo: true,
+        hasLiveAudio: true,
+        paused: false,
+        samplesBefore: 100,
+        samplesAfter: undefined,
+      }),
+    ).toBe("wait");
+  });
 });
 
 describe("shareVideoNeedsResync", () => {
@@ -180,5 +202,51 @@ describe("shareVideoNeedsResync", () => {
         framesAfter: 70,
       }),
     ).toBe("ok");
+  });
+});
+
+describe("sumInboundAudioCounters", () => {
+  it("returns undefined when no report has a valid counter", () => {
+    expect(sumInboundAudioCounters([])).toBeUndefined();
+    expect(sumInboundAudioCounters([{}])).toBeUndefined();
+    expect(
+      sumInboundAudioCounters([
+        { totalSamplesReceived: null, packetsReceived: null },
+      ]),
+    ).toBeUndefined();
+  });
+
+  it("keeps a real zero and discards negatives or non-finite values", () => {
+    expect(
+      sumInboundAudioCounters([{ totalSamplesReceived: 0 }]),
+    ).toBe(0);
+    expect(
+      sumInboundAudioCounters([
+        { totalSamplesReceived: -4 },
+        { totalSamplesReceived: Number.NaN },
+        { totalSamplesReceived: 12 },
+      ]),
+    ).toBe(12);
+  });
+
+  it("never adds packets to samples", () => {
+    expect(
+      sumInboundAudioCounters([
+        { totalSamplesReceived: 40 },
+        { totalSamplesReceived: 2 },
+      ]),
+    ).toBe(42);
+    expect(
+      sumInboundAudioCounters([
+        { packetsReceived: 40 },
+        { packetsReceived: 2 },
+      ]),
+    ).toBe(42);
+    expect(
+      sumInboundAudioCounters([
+        { totalSamplesReceived: 40 },
+        { packetsReceived: 2 },
+      ]),
+    ).toBe(40);
   });
 });

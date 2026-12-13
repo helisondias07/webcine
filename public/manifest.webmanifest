@@ -2,7 +2,7 @@
   "id": "/",
   "name": "WebCineTV",
   "short_name": "WebCine",
-  "description": "Crie uma sala, convide seus amigos e assistam juntos em tempo real.",
+  "description": "Crie uma sala, convide seus amigos e assistam juntos em tempo real. Chat por texto, sem instalar nada.",
   "lang": "pt-BR",
   "dir": "ltr",
   "start_url": "/",
@@ -13,6 +13,44 @@
   "background_color": "#090909",
   "theme_color": "#090909",
   "categories": ["entertainment", "social"],
+  "prefer_related_applications": false,
+  "shortcuts": [
+    {
+      "name": "Criar sala",
+      "short_name": "Criar",
+      "description": "Abrir uma sala nova e convidar quem você quiser.",
+      "url": "/create",
+      "icons": [
+        {
+          "src": "/logo192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Entrar com código",
+      "short_name": "Entrar",
+      "description": "Entrar em uma sala pelo código ou link do convite.",
+      "url": "/?entrar=1",
+      "icons": [
+        {
+          "src": "/logo192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ],
+  "screenshots": [
+    {
+      "src": "/screenshot_full.png",
+      "sizes": "2550x1277",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "Sala do WebCineTV com o filme no centro e o chat ao lado"
+    }
+  ],
   "icons": [
     {
       "src": "/logo192.png",

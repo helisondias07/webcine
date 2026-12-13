@@ -4,7 +4,9 @@ import { existsSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 
-const buildDir = path.resolve("build");
+// The default build uses ./build. The GitHub Pages package passes its own
+// directory so the standard Render output is never touched.
+const buildDir = path.resolve(process.env.WEBCINE_BUILD_DIR || "build");
 const routes = ["/", "/terms", "/privacy", "/faq"];
 const chromiumExecutable = [
   process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
@@ -98,6 +100,18 @@ const browser = await chromium.launch({
 try {
   for (const route of routes) {
     const page = await browser.newPage();
+    // The Pages package bakes an absolute API origin. Prerendering must not
+    // depend on that origin being awake (or on production data), so the
+    // caller can ask for the public routes to be rendered without it.
+    if (process.env.WEBCINE_PRERENDER_OFFLINE === "1") {
+      await page.route("**/metadata", (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: "{}",
+        }),
+      );
+    }
     await page.goto(`${baseUrl}${route}`, { waitUntil: "networkidle" });
     await page.waitForSelector("#root");
     await page.waitForTimeout(100);

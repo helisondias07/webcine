@@ -1,0 +1,34 @@
+name = "webcine-edge"
+main = "worker/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
+routes = [
+  { pattern = "webcinetv.com.br/*", zone_name = "webcinetv.com.br" },
+  { pattern = "www.webcinetv.com.br/*", zone_name = "webcinetv.com.br" }
+]
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "RoomDO"
+
+[[durable_objects.bindings]]
+name = "REGISTRY"
+class_name = "RegistryDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomDO", "RegistryDO"]
+
+
+[assets]
+directory = "./build"
+binding = "ASSETS"
+run_worker_first = false
+html_handling = "drop-trailing-slash"
+
+[vars]
+ENVIRONMENT = "production"
+ALLOWED_ORIGINS = "https://webcine-edge.closedfps.workers.dev,https://webcinetv.com.br,https://www.webcinetv.com.br"
+FRONTEND_URL = "https://webcinetv.com.br"
+BUILD_REVISION = "9a21327443f4c48baa0d11c17d9be057692de09d"
+

@@ -268,6 +268,14 @@
     #050607;
 }
 
+/* The room shell owns the height; the stage must not force a second 16:9 box. */
+.playerContainer .playerStageInRoom {
+  height: 100%;
+  max-height: none;
+  aspect-ratio: auto;
+  border-radius: 0;
+}
+
 .flexCenter {
   display: flex;
   align-items: center;
@@ -646,6 +654,30 @@
   pointer-events: none;
 }
 
+.localAudioBanner {
+  top: auto;
+  bottom: 140px;
+  /* A state notice may contain the manual "Tentar de novo" button. */
+  pointer-events: auto;
+}
+
+.volumeAudioBanner {
+  top: auto;
+  bottom: 140px;
+  pointer-events: auto;
+}
+
+.shareAudioRetry {
+  margin-left: 6px;
+  padding: 2px 8px;
+  border: 0.5px solid currentColor;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
 .liveShareBadge {
   position: absolute;
   top: 10px;
@@ -909,6 +941,12 @@
 @media only screen and (max-width: 1024px) {
   .fullHeightColumn,
   .fullHeightColumnFullscreen {
+    height: auto;
+  }
+
+  /* Below the desktop shell the panel follows the content. A fixed inner
+     height let the floating chat dock overflow and sit on the details header. */
+  .leftColumnInner {
     height: auto;
   }
 }
@@ -1604,5 +1642,297 @@
   .chatPanel {
     width: min(300px, 34vw);
     height: min(42svh, 320px);
+  }
+}
+
+.soundDiagBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 140;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.soundDiagPanel {
+  width: min(92vw, 520px);
+  max-height: 85vh;
+  overflow: auto;
+  padding: 20px;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: var(--bg-surface, #121212);
+  color: #f4f1ea;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+}
+
+.soundDiagTitle {
+  margin: 0 0 8px;
+  font-size: 1.25rem;
+}
+
+.soundDiagState {
+  margin: 0 0 12px;
+  font-weight: 700;
+  color: #f0b429;
+}
+
+.soundDiagList {
+  margin: 0 0 12px;
+  padding-left: 20px;
+  line-height: 1.5;
+}
+
+.soundDiagNote {
+  margin: 0 0 16px;
+  opacity: 0.8;
+  font-size: 0.85rem;
+}
+
+.soundDiagActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* G4: profile tab, larger touch targets and small-screen containment. */
+.chatPanelTab {
+  min-height: 44px;
+  padding: 8px 12px;
+  font-size: 0.78rem;
+}
+
+.profilePane {
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.profilePreview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-panel) 92%, transparent);
+}
+
+.profilePreviewAvatar {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.profilePreviewBody {
+  min-width: 0;
+}
+
+.profilePreviewName {
+  display: block;
+  font-size: 0.9rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.profilePreviewBubble {
+  margin: 4px 0 0;
+  font-size: 0.8rem;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
+.profileField {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.profileInput {
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--bg-surface);
+  color: var(--text-main);
+  font-size: 1rem;
+}
+
+.profileFieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.profileFieldset legend {
+  margin-bottom: 8px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.profileSwatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.profileSwatchLabel {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.profileSwatchInput {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.profileSwatch {
+  width: 34px;
+  height: 34px;
+  border: 2px solid var(--border-soft);
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+}
+
+.profileSwatchAuto {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-surface);
+  color: var(--text-main);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.profileSwatchInput:checked + .profileSwatch {
+  border-color: var(--accent-warm);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-warm) 35%, transparent);
+}
+
+.profileSwatchInput:focus-visible + .profileSwatch {
+  outline: 3px solid var(--text-main);
+  outline-offset: 2px;
+}
+
+.profileActions {
+  display: flex;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.profileSave,
+.profileCancel {
+  min-height: 44px;
+  flex: 1;
+  border-radius: 999px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.profileSave {
+  border: none;
+  background: var(--accent-warm);
+  color: #111;
+}
+
+.profileCancel {
+  border: 1px solid var(--border-soft);
+  background: transparent;
+  color: var(--text-main);
+}
+
+@media only screen and (max-width: 380px) {
+  .chatPanelTabs {
+    gap: 2px;
+  }
+
+  .chatPanelTab {
+    padding: 8px;
+    font-size: 0.7rem;
+  }
+
+  .profilePane {
+    padding: 10px;
+    gap: 10px;
+  }
+}
+
+@media (pointer: coarse) {
+  .chatPanelTab,
+  .chatToggle,
+  .topActionButton,
+  .peopleListItem {
+    min-height: 44px;
+  }
+}
+
+.chatTabPane {
+  height: 100%;
+  min-height: 0;
+}
+
+.peopleList[hidden],
+.chatTabPane[hidden] {
+  display: none;
+}
+
+.chatTabPane > * {
+  height: 100%;
+}
+
+/* G4 layout guard: flex children may shrink, video keeps its aspect. */
+.playerArea,
+.playerContainer,
+.chatDock,
+.leftColumn,
+.leftColumnInner {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.playerContainer :global(video) {
+  max-width: 100%;
+  object-fit: contain;
+}
+
+@media only screen and (max-width: 360px) {
+  .chatPanel {
+    width: calc(100vw - 12px);
+  }
+
+  .chatPanelHeader {
+    padding-inline: 8px;
+  }
+
+  .chatPanelTab {
+    padding-inline: 7px;
+  }
+
+  .profilePane {
+    padding: 8px;
   }
 }

@@ -13,6 +13,7 @@
     "dev:br": "concurrently -n backend,frontend -c green,blue \"npm run dev\" \"npm run ui:open\"",
     "build": "npm run buildReact && npm run typecheckServer",
     "buildReact": "vite build && node scripts/prerender-public.mjs && npm run typecheck",
+    "build:pages": "node scripts/build-pages.mjs .",
     "prerender": "node scripts/prerender-public.mjs",
     "test:cors": "node scripts/validate-cors.mjs",
     "test:unit": "vitest run --dir src",

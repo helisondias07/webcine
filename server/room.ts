@@ -1,4 +1,5 @@
 import config from "./config.ts";
+import { LocalCopies } from "./localCopies.ts";
 import axios from "axios";
 import { Server, Socket } from "socket.io";
 import {
@@ -85,6 +86,7 @@ export class Room {
   public roster: User[] = [];
   private lastTsMap = Date.now();
   private tsMap: NumberDict = {};
+  private copies = new LocalCopies();
   private io: Server;
   private socketIdMap: StringDict = {};
   private connectionEpoch = 0;
@@ -396,6 +398,14 @@ export class Room {
       );
       socket.on("CMD:host", (data: unknown) => {
         validateLock() && this.startHosting(socket, String(data));
+      });
+      socket.on("CMD:localCopy", (token:unknown, reply:unknown) => {
+        if (token === null) { this.copies.exit(socket.id); return; }
+        if (typeof reply !== "function") return;
+        if (this.video || this.socketIdMap[socket.clientId] !== socket.id) {
+          reply({ok:false}); return;
+        }
+        reply(this.copies.join(socket.id,token));
       });
       socket.on("CMD:play", () => {
         validateLock() && this.playVideo(socket);
@@ -767,6 +777,7 @@ export class Room {
     if (data && data.length > 50000) {
       return;
     }
+    this.copies.clear();
     this.video = data;
     this.videoTS = 0;
     // Choosing a video starts the room. Other browsers block unmuted autoplay,
@@ -1064,12 +1075,14 @@ export class Room {
   };
 
   private playVideo = (socket: Socket) => {
+    this.copies.play();
     socket.broadcast.emit("REC:play", this.video);
     this.paused = false;
     this.dirty = true;
   };
 
   private pauseVideo = (socket: Socket) => {
+    this.copies.pause();
     socket.broadcast.emit("REC:pause");
     this.paused = true;
     this.dirty = true;
@@ -1079,6 +1092,7 @@ export class Room {
     if (!Number.isFinite(data) || String(data).length > 100) {
       return;
     }
+    this.copies.seek(data);
     this.videoTS = data;
     this.tsMap = {};
     this.seekGuardUntil = Date.now() + 2500;
@@ -1513,6 +1527,7 @@ export class Room {
   };
 
   private onDisconnect = (socket: Socket, reason: string) => {
+    this.copies.exit(socket.id);
     const { clientId } = socket;
     // A newer socket already owns this clientId (refresh or reconnect).
     // Leave the roster and the capture alone; the new tab rebuilds them.

@@ -140,6 +140,36 @@ export const FAQ = () => {
       </section>
 
       <section style={sectionStyle}>
+        <h2>O chat tem voz, câmera ou microfone?</h2>
+        <p>
+          Não. O WebCineTV usa chat por texto e compartilhamento de tela com o
+          som do conteúdo. Nenhum microfone ou câmera é pedido, e não existe
+          chamada de voz nesta versão.
+        </p>
+      </section>
+
+      <section style={sectionStyle}>
+        <h2>O som não sai no meu aparelho</h2>
+        <p>
+          Se aparecer &ldquo;Ativar som&rdquo;, toque no botão: o navegador pediu
+          um gesto para liberar o áudio. Se você mesmo desligou o som, o WebCine
+          respeita a escolha e não aumenta o volume sozinho. &ldquo;Estou sem
+          som&rdquo; ajuda a conferir a saída de áudio, o Bluetooth e o volume do
+          aparelho.
+        </p>
+      </section>
+
+      <section style={sectionStyle}>
+        <h2>Preciso instalar um aplicativo?</h2>
+        <p>
+          Não. No celular ou tablet, abra o menu do navegador e escolha
+          &ldquo;Adicionar à tela inicial&rdquo; para usar o WebCineTV como um
+          app. As atualizações chegam pelo navegador; quando houver uma versão
+          nova, uma barra oferece atualizar sem derrubar a sala.
+        </p>
+      </section>
+
+      <section style={sectionStyle}>
         <h2>Existe limite de pessoas em uma sala?</h2>
         <p>
           Atualmente não existe um limite fixo, mas o serviço ainda não foi

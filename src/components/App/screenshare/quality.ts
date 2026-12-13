@@ -56,6 +56,10 @@ export const SHARE_QUALITY = {
   // Recovery after the link is clean again: +step every N clean 2s samples.
   recoveryStableSamples: 5,
   recoveryStep: 0.1,
+  // G4: a picture with no new encoded frame is "static", not "frozen". Only a
+  // freeze reported by the receiver counts, and it holds this many extra
+  // samples so a sustained stop still reaches the two-sample degrade rule.
+  freezeHoldSamples: 2,
   // CPU adaptation: after N consecutive "cpu" limited samples the sender
   // switches to "balanced" (fewer pixels instead of dropped frames), and goes
   // back to holding resolution after M clean samples.
@@ -320,6 +324,162 @@ export type NetworkAdaptResult = NetworkAdaptState & {
   severe: boolean;
 };
 
+/** Extra evidence for one sample. Both fields are optional; older callers
+ * keep passing a plain boolean as the fourth argument. */
+export type NetworkSampleHealth = {
+  /** A freeze confirmed by the receiver, not a still picture. */
+  frozen?: boolean;
+  /** The counters were missing this round: hold the scale, do not guess. */
+  statsMissing?: boolean;
+};
+
+export type StreamActivityKind = "playing" | "static" | "frozen" | "unknown";
+
+export type StreamActivityReason =
+  | "frames"
+  | "still"
+  | "freeze-count"
+  | "freeze-hold"
+  | "paused"
+  | "no-media"
+  | "switched"
+  | "missing";
+
+export type StreamActivityState = {
+  /** Last value of the frame counter the caller supplied: `framesEncoded` on
+   * the sender, `framesDecoded` on the receiver. */
+  encodedFrames: number | null;
+  freezeCount: number | null;
+  /** Samples left while a receiver-reported freeze is still in effect. */
+  freezeHold: number;
+  /** Identity of the stream being watched, used only to spot a switch. */
+  source: unknown;
+  last: StreamActivityKind;
+};
+
+export function emptyStreamActivity(): StreamActivityState {
+  return {
+    encodedFrames: null,
+    freezeCount: null,
+    freezeHold: 0,
+    source: undefined,
+    last: "unknown",
+  };
+}
+
+/** Raw counters for one stats sample. Cumulative, as `getStats()` reports. */
+export type StreamSampleSignals = {
+  /** Sender: cumulative `framesEncoded` of the outbound-rtp video. */
+  encodedFrames?: number | null;
+  /** Receiver: cumulative `framesDecoded` of the inbound-rtp video. Used when
+   * `encodedFrames` is absent, so one sample carries exactly one counter. */
+  decodedFrames?: number | null;
+  freezeCount?: number | null;
+  source?: unknown;
+  paused?: boolean;
+  noMedia?: boolean;
+};
+
+export type StreamActivityResult = {
+  state: StreamActivityState;
+  activity: StreamActivityKind;
+  frozen: boolean;
+  reason: StreamActivityReason;
+};
+
+function finiteOrNull(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") {
+    return null;
+  }
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+// A screen share of a slide, a paused file or a still menu encodes no new
+// frame, and the old code read that as a freeze and stepped the bitrate down
+// to 0.6 within four samples. The browser is the authority on a real freeze:
+// `freezeCount` only moves when the receiver actually missed the picture. A
+// flat frame counter without that evidence means the content did not change.
+export function evaluateStreamActivity(
+  state: StreamActivityState,
+  sample: StreamSampleSignals,
+): StreamActivityResult {
+  // One frame counter per sample: the sender reports `framesEncoded`, the
+  // receiver reports `framesDecoded`. Whichever arrives is the same signal.
+  const frames =
+    finiteOrNull(sample.encodedFrames) ?? finiteOrNull(sample.decodedFrames);
+  const freezeCount = finiteOrNull(sample.freezeCount);
+  const hasSource = Object.prototype.hasOwnProperty.call(sample, "source");
+  const switched =
+    hasSource && state.source !== undefined && sample.source !== state.source;
+  const next: StreamActivityState = {
+    encodedFrames: frames,
+    freezeCount,
+    freezeHold: state.freezeHold,
+    source: hasSource ? sample.source : state.source,
+    last: state.last,
+  };
+  const finish = (
+    activity: StreamActivityKind,
+    reason: StreamActivityReason,
+    frozen: boolean,
+  ): StreamActivityResult => {
+    next.last = activity;
+    return { state: next, activity, frozen, reason };
+  };
+
+  if (switched) {
+    // New stream, new counters and often one freeze while it warms up.
+    next.freezeHold = 0;
+    return finish("unknown", "switched", false);
+  }
+
+  const freezeDelta =
+    state.freezeCount === null || freezeCount === null
+      ? 0
+      : freezeCount - state.freezeCount;
+  // A freeze reported by the receiving side is the only proof that the picture
+  // actually stopped, so it outranks "paused" and "no media": those describe
+  // the sender's intent, and a guest can lose the picture while the host still
+  // has a live track (this used to land in "no-media" on the receiver).
+  if (freezeDelta > 0) {
+    next.freezeHold = SHARE_QUALITY.freezeHoldSamples;
+    return finish("frozen", "freeze-count", true);
+  }
+
+  if (sample.noMedia) {
+    next.freezeHold = 0;
+    return finish("static", "no-media", false);
+  }
+  if (sample.paused) {
+    next.freezeHold = 0;
+    return finish("static", "paused", false);
+  }
+  if (frames === null && freezeCount === null) {
+    next.freezeHold = 0;
+    return finish("unknown", "missing", false);
+  }
+
+  const encodedDelta =
+    state.encodedFrames === null || frames === null
+      ? null
+      : frames - state.encodedFrames;
+
+  if (encodedDelta !== null && encodedDelta > 0) {
+    next.freezeHold = 0;
+    return finish("playing", "frames", false);
+  }
+  if (next.freezeHold > 0) {
+    next.freezeHold -= 1;
+    return finish("frozen", "freeze-hold", true);
+  }
+  if (encodedDelta === 0) {
+    return finish("static", "still", false);
+  }
+  // First sample of a counter, or a counter reset: nothing to compare yet.
+  return finish("unknown", "missing", false);
+}
+
 // Decides how the network scale moves for one stats sample. Loss/RTT must stay
 // bad for 2 consecutive samples to degrade; recovery needs a few clean samples
 // (+0.1 every 5 samples, ~10s) so a short hiccup does not leave the picture
@@ -328,9 +488,15 @@ export function evaluateNetworkSample(
   state: NetworkAdaptState,
   loss: number,
   rttSeconds: number,
-  frozen = false,
+  frozen: boolean | NetworkSampleHealth = false,
 ): NetworkAdaptResult {
-  const severe = frozen || loss > 0.1 || rttSeconds > 0.7;
+  const health: NetworkSampleHealth =
+    typeof frozen === "boolean" ? { frozen } : frozen;
+  if (health.statsMissing) {
+    // No counters is not evidence of a bad link, and not proof of a good one.
+    return { ...state, changed: false, constrained: false, severe: false };
+  }
+  const severe = health.frozen === true || loss > 0.1 || rttSeconds > 0.7;
   const constrained = severe || loss > 0.05 || rttSeconds > 0.45;
   let { scale, constrainedSamples, stableSamples } = state;
   let changed = false;

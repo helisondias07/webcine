@@ -4,6 +4,7 @@ import config from "../config";
 import { cyrb53 } from "./hash";
 import React from "react";
 import { serverPath } from "./serverPath";
+import { avatarDataUri } from "./avatar";
 
 export function formatTimestamp(input: any, zeroTime?: number): string {
   if (
@@ -223,7 +224,8 @@ export const debounce = (callback: Function, wait = 500) => {
 };
 
 export const getDefaultPicture = (name: string, background = "a0a0a0") => {
-  return `https://ui-avatars.com/api/?name=${name}&background=${background}&size=256&color=ffffff`;
+  // Local SVG data URI: no avatar service and no name sent to the network.
+  return avatarDataUri(name, background);
 };
 
 export const isMobile = () => {

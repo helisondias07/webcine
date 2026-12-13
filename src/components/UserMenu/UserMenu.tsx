@@ -1,6 +1,6 @@
 import React from "react";
 import { Menu } from "@mantine/core";
-import { Socket } from "socket.io-client";
+import { RoomSocket } from "../App/roomSocket";
 // import styles from './UserMenu.module.css';
 import { IconBan, IconTrashFilled, IconX } from "@tabler/icons-react";
 
@@ -13,7 +13,7 @@ export const UserMenu = ({
   timestamp,
   isChatMessage,
 }: {
-  socket: Socket;
+  socket: RoomSocket;
   userToManage: string;
   trigger: React.ReactNode;
   icon?: string;

@@ -67,6 +67,59 @@ export function remoteAudioLooksStalled(
 
 export type ShareAudioCheck = "ok" | "wait" | "resync";
 
+export type InboundAudioCounter = {
+  totalSamplesReceived?: unknown;
+  packetsReceived?: unknown;
+};
+
+export type InboundAudioReading = {
+  value: number;
+  unit: "samples" | "packets";
+};
+
+/**
+ * Read one inbound audio counter without mixing units. A missing, null,
+ * negative or non-finite value is unavailable, not zero; a real zero is kept.
+ */
+export function readInboundAudioCounter(
+  reports: Iterable<InboundAudioCounter>,
+): InboundAudioReading | undefined {
+  let unit: "samples" | "packets" | undefined;
+  let total = 0;
+  let seen = false;
+  for (const report of reports) {
+    const candidates: Array<["samples" | "packets", unknown]> = [
+      ["samples", report.totalSamplesReceived],
+      ["packets", report.packetsReceived],
+    ];
+    for (const [candidateUnit, raw] of candidates) {
+      if (raw === undefined || raw === null) {
+        continue;
+      }
+      const value = Number(raw);
+      if (!Number.isFinite(value) || value < 0) {
+        continue;
+      }
+      if (unit === undefined) {
+        unit = candidateUnit;
+      }
+      if (unit !== candidateUnit) {
+        continue;
+      }
+      total += value;
+      seen = true;
+      break;
+    }
+  }
+  return seen && unit ? { value: total, unit } : undefined;
+}
+
+export function sumInboundAudioCounters(
+  reports: Iterable<InboundAudioCounter>,
+): number | undefined {
+  return readInboundAudioCounter(reports)?.value;
+}
+
 /**
  * Decide whether the viewer should ask the sharer to resend.
  * A live video track with no audio, or audio counters that stop while the
@@ -87,6 +140,15 @@ export function shareAudioNeedsResync(input: {
     return "resync";
   }
   if (input.paused) {
+    return "wait";
+  }
+  // Unavailable statistics are not proof of health. Treat them as "wait" so a
+  // frozen sender is not reported as OK just because getStats() had no audio
+  // row; a missing sample must never trigger a reconnect on its own.
+  if (
+    input.samplesBefore === undefined ||
+    input.samplesAfter === undefined
+  ) {
     return "wait";
   }
   if (

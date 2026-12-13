@@ -15,7 +15,7 @@ import {
 import { getCurrentSettings, updateSettings } from "./LocalSettings";
 import { getOrCreateClientId, serverPath } from "../../utils/utils";
 import { PermanentRoomModal } from "../Modal/PermanentRoomModal";
-import { Socket } from "socket.io-client";
+import { RoomSocket } from "../App/roomSocket";
 import { HexColorPicker } from "react-colorful";
 import {
   IconCheck,
@@ -68,7 +68,7 @@ interface SettingsModalProps {
   setModalOpen: (open: boolean) => void;
   roomLock: string;
   setRoomLock: (lock: boolean) => Promise<void>;
-  socket: Socket;
+  socket: RoomSocket;
   roomId: string;
   owner: string | undefined;
   setOwner: (owner: string) => void;

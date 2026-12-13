@@ -6,7 +6,7 @@ import {
   IconScreenShare,
   type IconProps,
 } from "@tabler/icons-react";
-import { NewRoomButton } from "../TopBar/TopBar";
+import { EntryActions } from "../Entry/EntryActions";
 import styles from "./Home.module.css";
 
 const features = [
@@ -23,7 +23,7 @@ const features = [
   {
     Icon: IconMessageFilled,
     title: "Converse na sala",
-    text: "Chat e participantes ficam ao lado do vídeo, sem interromper a sessão.",
+    text: "Chat por texto ao lado do vídeo, sem interromper a sessão. Sem pedir microfone ou câmera.",
   },
   {
     Icon: IconFile,
@@ -44,11 +44,11 @@ export const Home = () => (
                 A distância acaba quando o filme começa.
               </h1>
               <p className={styles.subText}>
-                Compartilhe sua tela, sincronize vídeos e converse com seus
-                amigos em uma sala privada. Sem instalar nada.
+                Compartilhe sua tela, sincronize vídeos e converse por texto com
+                seus amigos em uma sala privada. Sem instalar nada.
               </p>
+              <EntryActions />
               <div className={styles.heroActions}>
-                <NewRoomButton size="xl" roomTitle="" />
                 <a className={styles.heroSecondary} href="#como-funciona">
                   Como funciona
                 </a>

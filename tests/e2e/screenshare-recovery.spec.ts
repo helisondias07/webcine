@@ -189,9 +189,13 @@ test("espectador que entra depois recebe track de audio da transmissao", async (
     )
     .toEqual({ muted: false, audioState: "live" });
 
-  const recoverAudio = viewer.getByRole("button", { name: "Recuperar som" });
-  await expect(recoverAudio).toBeVisible();
-  await recoverAudio.click();
+  const soundHelp = viewer.getByRole("button", { name: "Estou sem som" });
+  await expect(soundHelp).toBeVisible();
+  await soundHelp.click();
+  const soundDialog = viewer.getByRole("dialog", { name: "Estou sem som" });
+  if (await soundDialog.isVisible()) {
+    await soundDialog.getByRole("button", { name: "Fechar" }).click();
+  }
   await expect
     .poll(() =>
       viewer.evaluate(

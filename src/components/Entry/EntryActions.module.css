@@ -1,0 +1,147 @@
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4, 16px);
+  width: 100%;
+  max-width: 760px;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: clamp(16px, 2.2vw, 24px);
+  border: 1px solid var(--border-soft, rgba(20, 22, 26, 0.12));
+  border-radius: var(--radius-lg, 16px);
+  background: var(--card-bg, rgba(255, 255, 255, 0.86));
+  box-shadow: var(--shadow-sm, 0 2px 8px rgba(0, 0, 0, 0.12));
+  min-width: 0;
+}
+
+.cardIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  color: var(--accent-warm, #955f05);
+  background: color-mix(in srgb, var(--accent-warm, #955f05) 12%, transparent);
+}
+
+.cardText {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cardTitle {
+  margin: 0;
+  font-family: "Sora", "Outfit", sans-serif;
+  font-size: 1.2rem;
+  line-height: 1.25;
+  color: var(--text-main, #17181a);
+}
+
+.cardTextBody {
+  margin: 0;
+  color: var(--text-muted, #65676c);
+  font-size: 0.95rem;
+}
+
+.cardAction {
+  margin-top: auto;
+}
+
+.cardAction > * {
+  width: 100%;
+}
+
+.cardAction :global(button) {
+  width: 100%;
+  min-height: 52px;
+  font-size: 1rem;
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: auto;
+}
+
+.label {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text-muted, #65676c);
+}
+
+.inputRow {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+
+.input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 52px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-soft, rgba(20, 22, 26, 0.18));
+  background: var(--bg-surface, #fff);
+  color: var(--text-main, #17181a);
+  font-size: 1rem;
+}
+
+.input::placeholder {
+  color: var(--text-subtle, #85878c);
+}
+
+.input:focus-visible,
+.submit:focus-visible {
+  outline: 3px solid var(--accent-warm, #955f05);
+  outline-offset: 2px;
+}
+
+.submit {
+  flex: 0 0 auto;
+  min-height: 52px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent-warm, #955f05);
+  color: #fff;
+  font-weight: 650;
+  font-size: 1rem;
+  cursor: pointer;
+}
+
+.submit:hover {
+  filter: brightness(1.06);
+}
+
+.error {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--danger-soft, #b93a3a);
+}
+
+.error::before {
+  content: "Atenção: ";
+}
+
+@media (max-width: 720px) {
+  .grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .inputRow {
+    flex-direction: column;
+  }
+
+  .submit {
+    width: 100%;
+  }
+}

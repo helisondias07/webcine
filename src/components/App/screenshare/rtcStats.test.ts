@@ -65,6 +65,33 @@ describe("accumulateRtcReport", () => {
     expect(s.videoHeight).toBe(720);
   });
 
+  it("reads decoded frames and freezes from inbound video only", () => {
+    const s = emptyRtcStatsSummary();
+    accumulateRtcReport(s, {
+      type: "inbound-rtp",
+      kind: "video",
+      framesDecoded: 120,
+      freezeCount: 2,
+    });
+    accumulateRtcReport(s, {
+      type: "inbound-rtp",
+      kind: "video",
+      framesDecoded: 80,
+      freezeCount: 1,
+    });
+    accumulateRtcReport(s, {
+      type: "outbound-rtp",
+      kind: "video",
+      bytesSent: 10,
+      framesEncoded: 999,
+      framesDecoded: 999,
+      freezeCount: 9,
+    });
+    expect(s.inboundFramesDecoded).toBe(120);
+    expect(s.inboundFreezeCount).toBe(2);
+    expect(s.outboundFramesEncoded).toBe(999);
+  });
+
   it("flags cpu quality limitation from outbound video only", () => {
     const s = emptyRtcStatsSummary();
     accumulateRtcReport(s, {

@@ -19,6 +19,7 @@ import { TopBar } from "./components/TopBar/TopBar";
 import { Footer } from "./components/Footer/Footer";
 import { RoomSkeleton } from "./components/RoomSkeleton/RoomSkeleton";
 import { InstallPrompt } from "./components/InstallPrompt/InstallPrompt";
+import { UpdateNotice } from "./components/UpdateNotice/UpdateNotice";
 import { serverPath } from "./utils/serverPath";
 import config from "./config";
 import { DEFAULT_STATE, MetadataContext } from "./MetadataContext";
@@ -410,6 +411,7 @@ class WebCineTVApp extends React.Component {
         <BrowserRouter>
           <SeoManager />
           <ThemeRouteSync />
+          <UpdateNotice />
           <Route
             path="/"
             exact

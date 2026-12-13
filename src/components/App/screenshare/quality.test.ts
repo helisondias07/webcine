@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   applyVideoCodecPreferences,
+  emptyStreamActivity,
   evaluateCpuSample,
   evaluateNetworkSample,
+  evaluateStreamActivity,
   getAdaptiveProfile,
   getSenderEncoding,
   getShareContentHint,
@@ -17,6 +19,7 @@ import {
   sortVideoCodecs,
   type CpuAdaptState,
   type NetworkAdaptState,
+  type StreamActivityState,
 } from "./quality";
 
 describe("getShareQualityProfile", () => {
@@ -542,5 +545,367 @@ describe("applyVideoCodecPreferences", () => {
         getTransceivers: () => [],
       } as unknown as RTCPeerConnection),
     ).not.toThrow();
+  });
+});
+
+// G4: the Direction measured a slide turning into 0.6 in four samples with
+// clean loss and 25 ms RTT. These cases pin the new classification.
+describe("stream activity (G4)", () => {
+  const fresh = (): NetworkAdaptState => ({
+    scale: 1,
+    constrainedSamples: 0,
+    stableSamples: 0,
+  });
+
+  // One 2s sample: run the activity classifier and the network rule together.
+  const step = (
+    activity: StreamActivityState,
+    adapt: NetworkAdaptState,
+    sample: {
+      encodedFrames?: number | null;
+      decodedFrames?: number | null;
+      freezeCount?: number | null;
+      source?: unknown;
+      paused?: boolean;
+      noMedia?: boolean;
+    },
+    loss = 0,
+    rtt = 0.025,
+  ) => {
+    const health = evaluateStreamActivity(activity, sample);
+    const result = evaluateNetworkSample(adapt, loss, rtt, {
+      frozen: health.frozen,
+      statsMissing: health.activity === "unknown",
+    });
+    return {
+      activity: health.state,
+      activityKind: health.activity,
+      reason: health.reason,
+      frozen: health.frozen,
+      result,
+    };
+  };
+
+  it("keeps the factor on a static slide (the Direction series)", () => {
+    // 01111100000000: one moving sample, five still, the rest moving again.
+    const series = "01111100000000";
+    let activity = emptyStreamActivity();
+    let adapt = fresh();
+    let frames = 900;
+    let freeze = 0;
+    for (let i = 0; i < series.length; i += 1) {
+      if (series[i] === "0") {
+        frames += 30;
+      }
+      const out = step(activity, adapt, { encodedFrames: frames, freezeCount: freeze });
+      activity = out.activity;
+      adapt = out.result;
+      expect(out.frozen).toBe(false);
+    }
+    expect(adapt.scale).toBe(1);
+    expect(activity.last).toBe("playing");
+  });
+
+  it("does not treat a still counter as a freeze with clean loss and 25 ms RTT", () => {
+    let activity = emptyStreamActivity();
+    let adapt = fresh();
+    let frames = 5_000;
+    activity = step(activity, adapt, { encodedFrames: frames, freezeCount: 0 }).activity;
+    for (let i = 0; i < 8; i += 1) {
+      const out = step(activity, adapt, { encodedFrames: frames, freezeCount: 0 });
+      activity = out.activity;
+      adapt = out.result;
+      expect(out.activityKind).toBe("static");
+      expect(out.frozen).toBe(false);
+    }
+    expect(adapt.scale).toBe(1);
+  });
+
+  it("ignores a paused file", () => {
+    let activity = emptyStreamActivity();
+    let adapt = fresh();
+    activity = step(activity, adapt, { encodedFrames: 120, freezeCount: 0 }).activity;
+    for (let i = 0; i < 6; i += 1) {
+      const out = step(activity, adapt, {
+        encodedFrames: 120,
+        freezeCount: 0,
+        paused: true,
+      });
+      activity = out.activity;
+      adapt = out.result;
+      expect(out.activityKind).toBe("static");
+      expect(out.frozen).toBe(false);
+    }
+    expect(adapt.scale).toBe(1);
+  });
+
+  it("does not read a stream switch as a freeze", () => {
+    const first = { id: 1 };
+    const second = { id: 2 };
+    let activity = emptyStreamActivity();
+    activity = step(activity, fresh(), { encodedFrames: 600, freezeCount: 0, source: first }).activity;
+    const switched = step(activity, fresh(), {
+      encodedFrames: 0,
+      freezeCount: 3,
+      source: second,
+    });
+    expect(switched.activityKind).toBe("unknown");
+    expect(switched.frozen).toBe(false);
+    // The next sample starts clean even though the freeze counter moved.
+    const next = step(switched.activity, fresh(), {
+      encodedFrames: 0,
+      freezeCount: 3,
+      source: second,
+    });
+    expect(next.activityKind).toBe("static");
+  });
+
+  it("marks a receiver-confirmed freeze, steps down once and recovers", () => {
+    let activity = emptyStreamActivity();
+    let adapt = fresh();
+    let frames = 400;
+    let freeze = 0;
+    activity = step(activity, adapt, { encodedFrames: frames, freezeCount: freeze }).activity;
+    // Freeze reported and frames stop.
+    freeze = 1;
+    let out = step(activity, adapt, { encodedFrames: frames, freezeCount: freeze });
+    expect(out.frozen).toBe(true);
+    expect(out.activityKind).toBe("frozen");
+    activity = out.activity;
+    adapt = out.result;
+    expect(adapt.scale).toBe(1);
+    out = step(activity, adapt, { encodedFrames: frames, freezeCount: freeze });
+    expect(out.frozen).toBe(true);
+    activity = out.activity;
+    adapt = out.result;
+    expect(adapt.scale).toBeCloseTo(0.8);
+    // Sustained stop stays severe but does not keep stepping every sample.
+    out = step(activity, adapt, { encodedFrames: frames, freezeCount: freeze });
+    activity = out.activity;
+    adapt = out.result;
+    expect(adapt.scale).toBeCloseTo(0.8);
+    // Frames return: five clean samples give the step back.
+    for (let i = 0; i < 5; i += 1) {
+      frames += 30;
+      out = step(activity, adapt, { encodedFrames: frames, freezeCount: freeze });
+      activity = out.activity;
+      adapt = out.result;
+    }
+    expect(out.frozen).toBe(false);
+    expect(adapt.scale).toBeCloseTo(0.9);
+  });
+
+  it("does not step down for a single freeze sample that immediately recovers", () => {
+    let activity = emptyStreamActivity();
+    let adapt = fresh();
+    let frames = 300;
+    activity = step(activity, adapt, { encodedFrames: frames, freezeCount: 0 }).activity;
+    let out = step(activity, adapt, { encodedFrames: frames, freezeCount: 1 });
+    expect(out.frozen).toBe(true);
+    activity = out.activity;
+    adapt = out.result;
+    frames += 30;
+    out = step(activity, adapt, { encodedFrames: frames, freezeCount: 1 });
+    expect(out.frozen).toBe(false);
+    expect(out.activityKind).toBe("playing");
+    adapt = out.result;
+    expect(adapt.scale).toBe(1);
+    expect(adapt.constrainedSamples).toBe(0);
+  });
+
+  it("still degrades on sustained loss while the picture is still", () => {
+    let activity = emptyStreamActivity();
+    let adapt = fresh();
+    let frames = 700;
+    activity = step(activity, adapt, { encodedFrames: frames, freezeCount: 0 }).activity;
+    let out = step(activity, adapt, { encodedFrames: frames, freezeCount: 0 }, 0.15, 0.025);
+    activity = out.activity;
+    adapt = out.result;
+    expect(adapt.scale).toBe(1);
+    out = step(activity, adapt, { encodedFrames: frames, freezeCount: 0 }, 0.15, 0.025);
+    adapt = out.result;
+    expect(adapt.scale).toBeCloseTo(0.8);
+  });
+
+  it("still degrades on a high RTT while the picture is still", () => {
+    let activity = emptyStreamActivity();
+    let adapt = fresh();
+    let frames = 800;
+    activity = step(activity, adapt, { encodedFrames: frames, freezeCount: 0 }).activity;
+    let out = step(activity, adapt, { encodedFrames: frames, freezeCount: 0 }, 0, 0.8);
+    activity = out.activity;
+    adapt = out.result;
+    out = step(activity, adapt, { encodedFrames: frames, freezeCount: 0 }, 0, 0.8);
+    adapt = out.result;
+    expect(adapt.scale).toBeCloseTo(0.8);
+  });
+
+  it("holds the factor when the statistics are missing", () => {
+    let activity = emptyStreamActivity();
+    let adapt: NetworkAdaptState & { changed?: boolean } = {
+      scale: 0.6,
+      constrainedSamples: 1,
+      stableSamples: 4,
+    };
+    for (let i = 0; i < 4; i += 1) {
+      const out = step(activity, adapt, { encodedFrames: null, freezeCount: null });
+      expect(out.activityKind).toBe("unknown");
+      expect(out.frozen).toBe(false);
+      activity = out.activity;
+      adapt = out.result;
+      expect(adapt.scale).toBe(0.6);
+      expect(adapt.constrainedSamples).toBe(1);
+      expect(adapt.stableSamples).toBe(4);
+      expect(adapt.changed).toBe(false);
+    }
+  });
+
+  // Receiver side: the watched stream is remote, so the counters come from
+  // inbound-rtp (`framesDecoded` + `freezeCount`), never from the local
+  // encoder. A confirmed freeze must read as frozen even if the caller still
+  // marks the local side as "no media".
+  it("receiver: a remote freeze 0,1,1 is frozen and never no-media", () => {
+    const remote = { id: "remote-screen" };
+    let activity = emptyStreamActivity();
+    let adapt = fresh();
+    // The remote picture is arriving; this sample only sets the baseline.
+    let out = step(activity, adapt, {
+      decodedFrames: 900,
+      freezeCount: 0,
+      source: remote,
+    });
+    expect(out.activityKind).toBe("unknown");
+    activity = out.activity;
+
+    // freezeCount 0 -> 1 while no new frame is decoded.
+    out = step(activity, adapt, {
+      decodedFrames: 900,
+      freezeCount: 1,
+      source: remote,
+    });
+    expect(out.activityKind).toBe("frozen");
+    expect(out.reason).toBe("freeze-count");
+    expect(out.frozen).toBe(true);
+    expect(out.reason).not.toBe("no-media");
+    expect(out.result.scale).toBe(1);
+    activity = out.activity;
+    adapt = out.result;
+
+    // freezeCount 1 -> 1: the hold keeps the evidence.
+    out = step(activity, adapt, {
+      decodedFrames: 900,
+      freezeCount: 1,
+      source: remote,
+    });
+    expect(out.activityKind).toBe("frozen");
+    expect(out.reason).toBe("freeze-hold");
+    expect(out.frozen).toBe(true);
+    expect(out.reason).not.toBe("no-media");
+    expect(out.result.scale).toBeCloseTo(0.8);
+    activity = out.activity;
+    adapt = out.result;
+
+    // Frames come back: the receiver recovers one step after 5 clean samples.
+    for (let i = 0; i < 5; i += 1) {
+      out = step(activity, adapt, {
+        decodedFrames: 900 + (i + 1) * 30,
+        freezeCount: 1,
+        source: remote,
+      });
+      activity = out.activity;
+      adapt = out.result;
+    }
+    expect(out.frozen).toBe(false);
+    expect(adapt.scale).toBeCloseTo(0.9);
+  });
+
+  it("receiver: a confirmed freeze wins over a no-media flag", () => {
+    const remote = { id: "remote-screen" };
+    const primed = step(emptyStreamActivity(), fresh(), {
+      decodedFrames: 300,
+      freezeCount: 0,
+      source: remote,
+    }).activity;
+    const health = evaluateStreamActivity(primed, {
+      decodedFrames: 300,
+      freezeCount: 1,
+      source: remote,
+      noMedia: true,
+    });
+    expect(health.activity).toBe("frozen");
+    expect(health.frozen).toBe(true);
+    expect(health.reason).toBe("freeze-count");
+  });
+
+  it("receiver: a still remote slide stays static and keeps the factor", () => {
+    const remote = { id: "remote-slide" };
+    let activity = step(emptyStreamActivity(), fresh(), {
+      decodedFrames: 1_200,
+      freezeCount: 0,
+      source: remote,
+    }).activity;
+    let adapt = fresh();
+    for (let i = 0; i < 6; i += 1) {
+      const out = step(activity, adapt, {
+        decodedFrames: 1_200,
+        freezeCount: 0,
+        source: remote,
+      });
+      expect(out.activityKind).toBe("static");
+      expect(out.reason).toBe("still");
+      expect(out.frozen).toBe(false);
+      activity = out.activity;
+      adapt = out.result;
+    }
+    expect(adapt.scale).toBe(1);
+  });
+
+  it("receiver: real absence is no-media and genuine frames are playing", () => {
+    const remote = { id: "remote-screen" };
+    const primed = step(emptyStreamActivity(), fresh(), {
+      decodedFrames: 60,
+      freezeCount: 0,
+      source: remote,
+    }).activity;
+    const absent = evaluateStreamActivity(primed, {
+      source: remote,
+      noMedia: true,
+    });
+    expect(absent.activity).toBe("static");
+    expect(absent.reason).toBe("no-media");
+    expect(absent.frozen).toBe(false);
+    const playing = evaluateStreamActivity(primed, {
+      decodedFrames: 120,
+      freezeCount: 0,
+      source: remote,
+    });
+    expect(playing.activity).toBe("playing");
+    expect(playing.frozen).toBe(false);
+  });
+
+  it("receiver: a track switch is not read as a freeze", () => {
+    const firstTrack = { id: "track-a" };
+    const secondTrack = { id: "track-b" };
+    let activity = step(emptyStreamActivity(), fresh(), {
+      decodedFrames: 500,
+      freezeCount: 0,
+      source: firstTrack,
+    }).activity;
+    const switched = step(activity, fresh(), {
+      decodedFrames: 0,
+      freezeCount: 2,
+      source: secondTrack,
+    });
+    expect(switched.activityKind).toBe("unknown");
+    expect(switched.reason).toBe("switched");
+    expect(switched.frozen).toBe(false);
+    activity = switched.activity;
+    const after = step(activity, fresh(), {
+      decodedFrames: 0,
+      freezeCount: 2,
+      source: secondTrack,
+    });
+    expect(after.activityKind).toBe("static");
+    expect(after.frozen).toBe(false);
   });
 });

@@ -16,15 +16,16 @@ import {
   isAllowedChatImageUrl,
   resolvedPictureUrl,
 } from "../../../shared/safeUrls";
-import { Socket } from "socket.io-client";
+import { RoomSocket } from "../App/roomSocket";
 import { IconSend } from "@tabler/icons-react";
 
 interface ChatProps {
   chat: ChatMessage[];
   nameMap: StringDict;
   nameColorMap: StringDict;
+  avatarColorMap: StringDict;
   pictureMap: StringDict;
-  socket: Socket | null;
+  socket: RoomSocket | null;
   scrollTimestamp: number;
   className?: string;
   getMediaDisplayName: (input?: string) => string;
@@ -232,6 +233,7 @@ export class Chat extends React.Component<ChatProps, ChatState> {
                 pictureMap={this.props.pictureMap}
                 nameMap={this.props.nameMap}
                 nameColorMap={this.props.nameColorMap}
+                avatarColorMap={this.props.avatarColorMap}
                 formatMessage={this.formatMessage}
                 owner={this.props.owner}
                 socket={this.props.socket}
@@ -311,6 +313,7 @@ const ChatMessage = ({
   message,
   nameMap,
   nameColorMap,
+  avatarColorMap,
   pictureMap,
   formatMessage,
   socket,
@@ -321,9 +324,10 @@ const ChatMessage = ({
   message: ChatMessage;
   nameMap: StringDict;
   nameColorMap: StringDict;
+  avatarColorMap: StringDict;
   pictureMap: StringDict;
   formatMessage: (cmd: string, msg?: string) => React.ReactNode;
-  socket: Socket | null;
+  socket: RoomSocket | null;
   owner: string | undefined;
   isChatDisabled: boolean | undefined;
   className: string;
@@ -336,6 +340,8 @@ const ChatMessage = ({
   const nameColorStyle = readableNameColor
     ? ({ "--name-color": readableNameColor } as React.CSSProperties)
     : undefined;
+  const avatarBackground =
+    avatarColorMap[id] || `#${getColorForStringHex(id)}`;
   return (
     <div
       style={{
@@ -351,7 +357,7 @@ const ChatMessage = ({
         <Avatar
           src={resolvedPictureUrl(
             pictureMap[id],
-            getDefaultPicture(nameMap[id], getColorForStringHex(id)),
+            getDefaultPicture(nameMap[id], avatarBackground),
           )}
         />
       ) : null}

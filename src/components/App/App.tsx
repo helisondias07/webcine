@@ -1,7 +1,13 @@
+import {
+  copyRequestId,
+  copyToken,
+  localCopyOutcome,
+} from "./copyToken";
 import type MediasoupClient from "mediasoup-client";
 import React from "react";
 import { Alert, Loader, Menu, Overlay, Title } from "@mantine/core";
-import io, { Socket } from "socket.io-client";
+import io, { Socket as IoClientSocket } from "socket.io-client";
+import { RoomSocket } from "./roomSocket";
 import {
   formatSpeed,
   iceServers,
@@ -53,6 +59,24 @@ import {
 } from "@tabler/icons-react";
 import { InviteButton } from "../InviteButton/InviteButton";
 import { isTouchLayout } from "../../utils/touchLayout";
+import { avatarDataUri, normalizeAvatarColor } from "../../utils/avatar";
+import {
+  canShowSoundHelp,
+  shareRoleFor,
+  showsCaptureAudioGuidance,
+  stageShowsSoundState,
+} from "../Room/soundHelp";
+import { shouldShowRoomDetails } from "../Room/debugUi";
+import { buildShareActivitySample } from "../Room/shareActivity";
+import {
+  isShareAutoEligible,
+  readShareWatchEnv,
+  shouldConsiderFragileAuto,
+} from "../Room/shareWatch";
+import {
+  AVATAR_COLOR_SAMPLES,
+  NAME_COLOR_SAMPLES,
+} from "../Room/profilePalette";
 import { t } from "../../i18n";
 import type WebTorrent from "webtorrent";
 import type Hls from "hls.js";
@@ -60,6 +84,7 @@ import { type MediaPlayerClass } from "dashjs";
 import { type Torrent } from "webtorrent";
 import {
   DEFAULT_CHAT_NAME,
+  DEFAULT_NAME_COLOR,
   getDisplayInitials,
   getReadableNameColor,
   normalizeDisplayName,
@@ -79,12 +104,13 @@ import {
   evaluateCpuSample,
   evaluateFragileAuto,
   evaluateNetworkSample,
+  evaluateStreamActivity,
+  emptyStreamActivity,
   getAdaptiveProfile,
   getSenderEncoding,
   getShareContentHint,
   getShareQualityLabel,
   getShareQualityProfile,
-  isTabletWatchLayout,
   getViewerSenderProfile,
   normalizeShareQualityMode,
   qualityFromScale,
@@ -106,14 +132,32 @@ import {
   computeBitrateKbps,
   emptyRtcStatsSummary,
 } from "./screenshare/rtcStats";
+import {
+  nextReceivedAudioSignal,
+  RECEIVED_AUDIBLE_LEVEL,
+  type ReceivedAudioSignal,
+} from "./receivedAudio";
 import { AudioLevelMeter } from "./screenshare/audioMeter";
 import {
   collectRemoteShareTracks,
   needsRemoteShareReattach,
+  readInboundAudioCounter,
   remoteAudioLooksStalled,
   shareAudioNeedsResync,
   shareVideoNeedsResync,
 } from "./screenshare/remoteStream";
+import {
+  ShareAudioDiagnostics,
+  classifyLocalAudioChoice,
+  volumeNeedsAttention,
+  type ShareAudioPath,
+} from "./screenshare/audioDiagnostics";
+import {
+  consumeSoundIntent,
+  freshAudioRecoveryBudget,
+  nextAudioRecovery,
+  type AudioRecoveryBudget,
+} from "./screenshare/audioRecovery";
 import { tracksToPublish } from "./screenshare/publish";
 import {
   displayMediaConstraintRejected,
@@ -133,6 +177,14 @@ import { releaseAdaptivePlayers } from "./adaptivePlayers";
 import { initialSeekTime } from "./htmlPlayback";
 import { leaderTimeFromMap } from "./leaderTime";
 import { isAllowedRoomMedia } from "../../utils/roomMedia";
+import { PlayerStage } from "../Room/PlayerStage";
+import { RoomPanel } from "../Room/RoomPanel";
+import { DetailsPanel } from "../Room/DetailsPanel";
+import {
+  resolveAudioState,
+  type AudioState,
+} from "../Room/audioState";
+import type { RoomDetails } from "../Room/details";
 import {
   isAllowedUserPicture,
   resolvedPictureUrl,
@@ -146,10 +198,21 @@ declare global {
       ourStream: MediaStream | undefined;
       videoRefs: HTMLVideoElementDict;
       videoPCs: PCDict;
-      socket?: Socket;
+      socket?: RoomSocket;
       webtorrent?: WebTorrent.Instance;
       hls?: Hls;
       dash?: MediaPlayerClass;
+      diagnostics?: {
+        getEvents(): ReadonlyArray<{
+          at: number;
+          sinceStartMs: number;
+          role: string;
+          path: string;
+          name: string;
+          detail?: string;
+        }>;
+        summary(): unknown;
+      };
     };
   }
 }
@@ -186,6 +249,25 @@ const debugLog = (...args: unknown[]) => {
   }
 };
 
+function describeAudioState(state: AudioState): string {
+  switch (state.kind) {
+    case "playing":
+      return state.level === "known"
+        ? "O player está tocando e há medida de som."
+        : "O player está tocando; a energia recebida ainda não tem medida.";
+    case "blocked":
+      return "O navegador pediu um toque para liberar o som.";
+    case "muted-chosen":
+      return "O som foi desligado por você; o WebCine mantém a sua escolha.";
+    case "muted-inherited":
+      return "O player está mudo neste aparelho.";
+    case "silent":
+      return "O player está tocando, mas a energia recebida está baixa ou não medida.";
+    default:
+      return "Nenhuma transmissão ativa.";
+  }
+}
+
 interface AppProps {
   vanity?: string;
   urlRoomId?: string;
@@ -204,8 +286,10 @@ interface AppState {
   nameMap: StringDict;
   pictureMap: StringDict;
   nameColorMap: StringDict;
+  avatarColorMap: StringDict;
   myName: string;
   myNameColor: string;
+  myAvatarColor: string;
   myPicture: string;
   loading: boolean;
   scrollTimestamp: number;
@@ -244,6 +328,13 @@ interface AppState {
   isChatDisabled: boolean;
   showChatColumn: boolean;
   showPeopleColumn: boolean;
+  profileTabOpen: boolean;
+  profileDraft: {
+    name: string;
+    nameColor: string;
+    avatarColor: string;
+  } | null;
+  profileDraftDirty: boolean;
   owner: string | undefined;
   vanity: string | undefined;
   password: string | undefined;
@@ -263,12 +354,18 @@ interface AppState {
   youtubeCaptionsEnabled: boolean;
   soundPromptMedia: string;
   playbackNeedsGesture: boolean;
+  /** The person muted or changed the volume in this session. */
+  soundTouchedByPerson: boolean;
+  showDetailsPanel: boolean;
+  showSoundDiagnostics: boolean;
   joinToasts: JoinToast[];
   countdownVisible: boolean;
   countdownText: string;
   countdownInProgress: boolean;
   connectionQuality: "idle" | "good" | "adjusting" | "poor" | "reconnecting";
   shareAudioMissing: boolean;
+  audioRecoveryExhausted: boolean;
+  remoteAudioSignal: ReceivedAudioSignal;
 }
 
 type JoinToast = {
@@ -312,11 +409,15 @@ export class App extends React.Component<AppProps, AppState> {
     nameMap: {},
     pictureMap: {},
     nameColorMap: {},
+    avatarColorMap: {},
     myName: normalizeDisplayName(
       window.localStorage.getItem("watchparty-username") ?? "",
     ),
     myNameColor: normalizeNameColor(
       window.localStorage.getItem(NAME_COLOR_STORAGE_KEY),
+    ),
+    myAvatarColor: normalizeAvatarColor(
+      window.localStorage.getItem("watchparty-avatar-color") ?? "",
     ),
     myPicture: "",
     loading: true,
@@ -354,10 +455,13 @@ export class App extends React.Component<AppProps, AppState> {
       ? false
       : Boolean(
           Number(
-            window.localStorage.getItem("watchparty-showchatcolumn") ?? "0",
+            window.localStorage.getItem("watchparty-showchatcolumn") ?? "1",
           ),
         ),
     showPeopleColumn: false,
+    profileTabOpen: false,
+    profileDraft: null,
+    profileDraftDirty: false,
     // Boolean(
     //       Number(
     //         window.localStorage.getItem('watchparty-showpeoplecolumn') ?? '0',
@@ -389,16 +493,21 @@ export class App extends React.Component<AppProps, AppState> {
     youtubeCaptionsEnabled: false,
     soundPromptMedia: "",
     playbackNeedsGesture: false,
+    soundTouchedByPerson: false,
+    showDetailsPanel: false,
+    showSoundDiagnostics: false,
     joinToasts: [],
     countdownVisible: false,
     countdownText: "",
     countdownInProgress: false,
     connectionQuality: "idle",
     shareAudioMissing: false,
+    audioRecoveryExhausted: false,
+    remoteAudioSignal: "unknown",
   };
-  socket: Socket = null!;
-  mediasoupPubSocket: Socket | null = null;
-  mediasoupSubSocket: Socket | null = null;
+  socket: RoomSocket = null!;
+  mediasoupPubSocket: IoClientSocket | null = null;
+  mediasoupSubSocket: IoClientSocket | null = null;
   ytDebounce = true;
   observedMediaTime = 0;
   observedAt = 0;
@@ -409,6 +518,20 @@ export class App extends React.Component<AppProps, AppState> {
   roomEntryRequest?: AbortController;
   activeConversion?: AbortController;
   unmounted = false;
+  /** `?player=legacy` or the stored legacy flag restores the previous player. */
+  usePlayerStage = (() => {
+    try {
+      const requested = new URLSearchParams(window.location.search).get(
+        "player",
+      );
+      if (requested === "legacy") {
+        return false;
+      }
+      return window.localStorage.getItem("watchparty-player") !== "legacy";
+    } catch {
+      return true;
+    }
+  })();
   youtubeStartByMe = false;
   youtubeStartUrl = "";
   youtubeStartTimer: number | undefined = undefined;
@@ -416,6 +539,13 @@ export class App extends React.Component<AppProps, AppState> {
   localStreamToPublish?: MediaStream;
   isLocalStreamAFile = false;
   localFileObjectUrl: string | undefined = undefined;
+  localToken = "";
+  localFileSyncActive = false;
+  copyEpoch = 0;
+  localCopyRequest: string | null = null;
+  localCopyTimer: number | undefined = undefined;
+  pendingLocalCopy?: { token: string; file?: File; turn: number };
+  playbackEpoch = 0;
   publisherConns: PCDict = {};
   pendingIceCandidates = new WeakMap<
     RTCPeerConnection,
@@ -432,14 +562,23 @@ export class App extends React.Component<AppProps, AppState> {
   publisherRecreateTimers: Record<string, number> = {};
   publisherNeedsReset = new Set<string>();
   lastResyncByViewer: Record<string, number> = {};
-  audioResyncRequests = 0;
   // Latest RTC stats snapshot. Kept off React state: it is not rendered, and
   // a setState every 2s would re-render this very large component for nothing.
   mediaHealth?: MediaHealth;
   shareContentHintOverride?: ShareContentHint;
   audioMeter = new AudioLevelMeter();
+  remoteAudioMeter = new AudioLevelMeter();
+  remoteAudioSignal: ReceivedAudioSignal = "unknown";
   audioMeterFill = React.createRef<HTMLDivElement>();
   audioCheckTimer: number | undefined = undefined;
+  shareAudioDiagnostics = new ShareAudioDiagnostics();
+  audioRecoveryBudget: AudioRecoveryBudget = freshAudioRecoveryBudget();
+  // Only a real mute button or volume slider action sets these. They keep the
+  // viewer's choice separate from an inherited element mute (autoplay).
+  userChoseMuted = false;
+  userChoseVolumeZero = false;
+  pendingSoundIntent = false;
+  lastSharePlayError?: string;
   shareReclaimTimes: number[] = [];
   lastAppliedShareProfileKey = "";
   viewerShareQualityMap: Record<string, ShareQualityMode> = {};
@@ -449,11 +588,12 @@ export class App extends React.Component<AppProps, AppState> {
   shareTrackWatcher?: MediaStream;
   lastShareCaptureHeight = 0;
   audioCheckGeneration = 0;
+  lastAudioCounterUnit?: "samples" | "packets";
+  lastAudioCounterTrackId?: string;
   consumerConn?: RTCPeerConnection;
   remoteShareStream?: MediaStream;
   remoteShareAttachedIds = new Set<string>();
   progressUpdater?: number;
-  heartbeat: number | undefined = undefined;
   syncUpdater: number | undefined = undefined;
   rtcStatsUpdater: number | undefined = undefined;
   shareNetworkScale = 1;
@@ -468,8 +608,7 @@ export class App extends React.Component<AppProps, AppState> {
     weakSamples: 0,
     cleanSamples: 0,
   };
-  lastOutboundFramesEncoded = 0;
-  lastInboundFreezeCount = -1;
+  streamActivity = emptyStreamActivity();
   lastInboundPacketsLost = -1;
   lastInboundPacketsReceived = 0;
   // Sender CPU pressure (qualityLimitationReason "cpu"), see evaluateCpuSample.
@@ -508,6 +647,7 @@ export class App extends React.Component<AppProps, AppState> {
 
   componentDidMount() {
     this.unmounted = false;
+    window.watchparty.diagnostics = this.shareAudioDiagnostics;
     document.addEventListener("fullscreenchange", this.onFullScreenChange);
     document.addEventListener("keydown", this.onKeydown);
     const leftVideo = document.getElementById(
@@ -526,16 +666,6 @@ export class App extends React.Component<AppProps, AppState> {
       this.onProfileUpdated as EventListener,
     );
     document.addEventListener("visibilitychange", this.onDocumentVisible);
-
-    // Send heartbeat to the server
-    this.heartbeat = window.setInterval(
-      () => {
-        fetch(serverPath + "/ping").catch((e) => {
-          console.warn("[heartbeat] Falha ao enviar ping:", e);
-        });
-      },
-      10 * 60 * 1000,
-    );
 
     void testAutoplay().then((canAutoplay) => {
       if (!this.unmounted && this.state.state === "starting") {
@@ -576,7 +706,6 @@ export class App extends React.Component<AppProps, AppState> {
     );
     document.removeEventListener("visibilitychange", this.onDocumentVisible);
     window.clearTimeout(this.turnRefreshTimer);
-    window.clearInterval(this.heartbeat);
     window.clearInterval(this.progressUpdater);
     window.clearInterval(this.syncUpdater);
     window.clearInterval(this.rtcStatsUpdater);
@@ -587,6 +716,7 @@ export class App extends React.Component<AppProps, AppState> {
     this.joinToastTimeouts.forEach((timeoutId) => {
       window.clearTimeout(timeoutId);
     });
+    this.remoteAudioMeter.stop();
     this.joinToastTimeouts.clear();
     this.clearCountdownTimers();
     window.clearTimeout(this.errorMessageTimeout);
@@ -596,6 +726,7 @@ export class App extends React.Component<AppProps, AppState> {
       hls: window.watchparty.hls,
       dash: window.watchparty.dash,
     });
+    this.clearLocalFileObjectUrl();
     this.socket?.removeAllListeners();
     this.socket?.disconnect();
     window.watchparty.socket = undefined;
@@ -603,6 +734,14 @@ export class App extends React.Component<AppProps, AppState> {
   }
 
   clearLocalFileObjectUrl = () => {
+    this.playbackEpoch++;
+    this.copyEpoch++;
+    this.localCopyRequest = null;
+    this.pendingLocalCopy = undefined;
+    window.clearTimeout(this.localCopyTimer);
+    if (this.localToken && this.socket?.connected) this.socket.emit("CMD:localCopy",null);
+    this.localToken = "";
+    this.localFileSyncActive = false;
     if (this.localFileObjectUrl) {
       URL.revokeObjectURL(this.localFileObjectUrl);
       this.localFileObjectUrl = undefined;
@@ -755,25 +894,21 @@ export class App extends React.Component<AppProps, AppState> {
     }
   };
 
-  join = (roomId: string, shard: number | "") => {
+  join = (roomId: string, _shard: number | "") => {
     const password = getSavedPasswords()[roomId] ?? "";
-    const socket = io(serverPath + roomId, {
-      transports: ["websocket"],
-      forceNew: true,
-      query: {
-        clientId,
-        shard,
-        roomId: roomId.slice(1),
-      },
-      auth: {
-        sessionId: getOrCreateSessionId(),
-        password,
-      },
+    this.cancelLocalCopyWait();
+    const socket = new RoomSocket(serverPath, roomId, {
+      clientId,
+      sessionId: getOrCreateSessionId(),
+      password,
     });
     this.socket = socket;
     window.watchparty.socket = socket;
     socket.removeAllListeners();
     socket.on("connect", async () => {
+      // A new socket means a new transmission context: an old "play when the
+      // track arrives" intent must not leak into it.
+      this.pendingSoundIntent = false;
       this.setState({
         state: "connected",
         overlayMsg: "",
@@ -783,10 +918,12 @@ export class App extends React.Component<AppProps, AppState> {
         successMessage: "",
         warningMessage: "",
       });
+      if (this.localFileSyncActive && this.localToken) this.joinCopy(this.localToken);
       this.updateName(this.state.myName || DEFAULT_CHAT_NAME, {
         forceFallback: true,
       });
       this.updateNameColor(this.state.myNameColor);
+      this.updateAvatarColor(this.state.myAvatarColor);
       if (this.state.myPicture && isAllowedUserPicture(this.state.myPicture)) {
         this.updatePicture(this.state.myPicture);
       }
@@ -826,6 +963,8 @@ export class App extends React.Component<AppProps, AppState> {
       });
     });
     socket.on("disconnect", (reason) => {
+      this.cancelLocalCopyWait();
+      if(this.localFileSyncActive){this.copyEpoch++; this.localPause();}
       if (reason === "io server disconnect") {
         this.setState({ overlayMsg: "A conexão com a sala foi encerrada." });
       }
@@ -848,6 +987,17 @@ export class App extends React.Component<AppProps, AppState> {
       socket.disconnect();
       window.location.assign("/");
     });
+    socket.on(
+      "REC:localCopyResult",
+      (data: {
+        req?: string;
+        ok?: boolean;
+        time?: number;
+        playing?: boolean;
+        different?: boolean;
+        reason?: string;
+      }) => this.handleLocalCopyResult(data),
+    );
     socket.on("REC:play", () => {
       this.suppressYouTubeStateSyncUntil = Date.now() + 1500;
       if (this.usingYoutube()) {
@@ -888,6 +1038,11 @@ export class App extends React.Component<AppProps, AppState> {
     });
     socket.on("REC:host", async (data: HostState) => {
       let currentMedia = data.video || "";
+      if (this.isLocalFileSync() && currentMedia === "") {
+        // Each person's own local copy is not the room's hosted media.
+        return;
+      }
+      if(currentMedia && this.localFileSyncActive) this.clearLocalFileObjectUrl();
       this.suppressYouTubeStateSyncUntil = Date.now() + 2500;
       const startedHere =
         this.youtubeStartByMe && currentMedia === this.youtubeStartUrl;
@@ -915,6 +1070,22 @@ export class App extends React.Component<AppProps, AppState> {
         // Ignore, it's probably a reconnection
         return;
       }
+      const startingShare =
+        (isScreenShare(currentMedia) || isFileShare(currentMedia)) &&
+        currentMedia !== this.state.roomMedia;
+      if (startingShare) {
+        this.shareAudioDiagnostics.start(
+          "viewer",
+          currentMedia.includes("@") ? "mediasoup-client" : "direct-peer",
+        );
+        this.shareAudioDiagnostics.note(
+          "share-start",
+          isFileShare(currentMedia) ? "file" : "screen",
+        );
+        this.audioRecoveryBudget = freshAudioRecoveryBudget();
+        this.pendingSoundIntent = false;
+        this.lastSharePlayError = undefined;
+      }
       this.setState(
         {
           roomMedia: currentMedia,
@@ -930,10 +1101,18 @@ export class App extends React.Component<AppProps, AppState> {
             isYouTube(currentMedia) &&
             !data.paused &&
             !startedHere,
-          soundPromptMedia: "",
+          // A reconnection of the same share keeps the visible sound prompt.
+          soundPromptMedia:
+            currentMedia === this.state.roomMedia
+              ? this.state.soundPromptMedia
+              : "",
+          audioRecoveryExhausted: startingShare
+            ? false
+            : this.state.audioRecoveryExhausted,
         },
         async () => {
           const leftVideo = this.HTMLInterface.getVideoEl();
+          if (this.localFileSyncActive && !currentMedia) return;
 
           releaseAdaptivePlayers({
             hls: window.watchparty.hls,
@@ -975,7 +1154,7 @@ export class App extends React.Component<AppProps, AppState> {
               });
               return;
             }
-            if (leftVideo && !this.localStreamToPublish) {
+            if (leftVideo && !this.localStreamToPublish && !this.userChoseMuted) {
               leftVideo.muted = false;
             }
             await this.setupRTCConnections();
@@ -1292,6 +1471,9 @@ export class App extends React.Component<AppProps, AppState> {
     });
     socket.on("REC:nameColorMap", (data: StringDict) => {
       this.setState({ nameColorMap: data });
+    });
+    socket.on("REC:avatarColorMap", (data: StringDict) => {
+      this.setState({ avatarColorMap: data ?? {} });
     });
     socket.on("REC:pictureMap", (data: StringDict) => {
       this.setState({ pictureMap: data });
@@ -1770,6 +1952,179 @@ export class App extends React.Component<AppProps, AppState> {
     }
   };
 
+  isLocalFileSync = () => this.localFileSyncActive;
+
+  cancelLocalCopyWait = () => {
+    this.localCopyRequest = null;
+    this.pendingLocalCopy = undefined;
+    window.clearTimeout(this.localCopyTimer);
+    this.localCopyTimer = undefined;
+  };
+
+  joinCopy = (token: string, file?: File) => {
+    const turn = ++this.copyEpoch;
+    const req = copyRequestId();
+    this.localCopyRequest = req;
+    this.pendingLocalCopy = { token, file, turn };
+    if (!this.socket?.connected) {
+      this.localCopyRequest = null;
+      this.pendingLocalCopy = undefined;
+      this.showWarningMessage(
+        "Não foi possível comparar as cópias na sala. Conecte-se e tente novamente.",
+        10000,
+      );
+      return;
+    }
+    this.socket.emit("CMD:localCopy", { token, req });
+    window.clearTimeout(this.localCopyTimer);
+    this.localCopyTimer = window.setTimeout(() => {
+      if (this.localCopyRequest !== req) {
+        return;
+      }
+      this.localCopyRequest = null;
+      this.pendingLocalCopy = undefined;
+      this.showWarningMessage(
+        "Não foi possível comparar as cópias na sala. Conecte-se e tente novamente.",
+        10000,
+      );
+    }, 5000);
+  };
+
+  handleLocalCopyResult = (data: {
+    req?: string;
+    ok?: boolean;
+    time?: number;
+    playing?: boolean;
+    different?: boolean;
+    reason?: string;
+  }) => {
+    const outcome = localCopyOutcome(this.localCopyRequest, data);
+    if (outcome === "stale") {
+      // A late answer to an older attempt must not touch the current state.
+      return;
+    }
+    this.localCopyRequest = null;
+    window.clearTimeout(this.localCopyTimer);
+    const pending = this.pendingLocalCopy;
+    this.pendingLocalCopy = undefined;
+    if (!pending || pending.turn !== this.copyEpoch || this.unmounted) {
+      return;
+    }
+    if (outcome !== "accepted") {
+      this.showWarningMessage(
+        outcome === "different"
+          ? "Os arquivos são diferentes. Escolha a mesma versão do vídeo que a outra pessoa abriu."
+          : outcome === "busy"
+            ? "A sala está ocupada. Tente de novo em instantes."
+            : outcome === "staleSession"
+              ? "A sessão da sala mudou. Recarregue a página e tente de novo."
+              : "Não foi possível comparar as cópias na sala. Escolha o vídeo novamente.",
+        10000,
+      );
+      return;
+    }
+    this.applyLocalCopy(pending.token, pending.file, data.time, data.playing);
+  };
+
+  applyLocalCopy = (
+    token: string,
+    file?: File,
+    time?: number,
+    playing?: boolean,
+  ) => {
+    if (!this.localFileSyncActive && this.state.roomMedia) {
+      return;
+    }
+    const video = this.HTMLInterface.getVideoEl();
+    if (!video) {
+      this.socket.emit("CMD:localCopy", null);
+      return;
+    }
+    this.localToken = token;
+    this.localFileSyncActive = true;
+    const action = ++this.playbackEpoch;
+    const position = Number(time) || 0;
+    this.suppressSeekPublishUntil = Date.now() + 1500;
+    this.observedAt = 0;
+    if (file) {
+      const url = URL.createObjectURL(file);
+      this.localFileObjectUrl = url;
+      video.srcObject = null;
+      video.src = url;
+      video.load();
+      this.showWarningMessage(
+        "Cada pessoa abre a própria cópia. Só o código de comparação e os controles são compartilhados.",
+        6000,
+      );
+    }
+    const resume = () => {
+      if (
+        action !== this.playbackEpoch ||
+        !this.localFileSyncActive
+      ) {
+        return;
+      }
+      this.suppressSeekPublishUntil = Date.now() + 1500;
+      video.currentTime = position;
+      if (playing) void this.localPlay();
+    };
+    this.setState(
+      {
+        roomMedia: "local-file://copy",
+        roomPaused: true,
+        loading: false,
+        nonPlayableMedia: false,
+        soundPromptMedia: "",
+        playbackNeedsGesture: false,
+        tsMap: {},
+      },
+      () => {
+        if (video.readyState >= 1) resume();
+        else video.addEventListener("loadedmetadata", resume, { once: true });
+      },
+    );
+  };
+
+  startLocalFileSync = async () => {
+    const files = await openFileSelector("video/*");
+    const file = files?.[0];
+    if (!file) {
+      return;
+    }
+    if (this.localStreamToPublish) {
+      await this.stopPublishingLocalStream();
+    }
+    this.clearLocalFileObjectUrl();
+    const turn=this.copyEpoch;
+    try {
+      const token=await copyToken(file,this.state.roomId);
+      if(turn===this.copyEpoch && !this.state.roomMedia && !this.unmounted)
+        this.joinCopy(token,file);
+    } catch {
+      this.showWarningMessage("Não foi possível conferir o arquivo. Use uma conexão segura e escolha o vídeo novamente.");
+    }
+  };
+
+  stopLocalFileSync = () => {
+    if (!this.isLocalFileSync()) {
+      return;
+    }
+    const video = this.HTMLInterface.getVideoEl();
+    if (video) {
+      video.pause();
+      video.removeAttribute("src");
+      video.srcObject = null;
+      video.load();
+    }
+    this.clearLocalFileObjectUrl();
+    this.setState({
+      roomMedia: "",
+      roomPaused: false,
+      loading: true,
+      soundPromptMedia: "",
+    });
+  };
+
   startFileShare = async (useMediaSoup: boolean) => {
     const files = await openFileSelector(
       "video/*,.mkv,.webm,.mp4,.m4v,.mov,.avi",
@@ -1923,6 +2278,7 @@ export class App extends React.Component<AppProps, AppState> {
       }
       this.consumerConn = undefined;
       this.remoteShareStream = undefined;
+      this.resetRemoteAudioSignal();
     }
     this.socket.emit("CMD:joinScreenShare", { file: false, mediasoup: false });
     return true;
@@ -2171,16 +2527,23 @@ export class App extends React.Component<AppProps, AppState> {
     };
 
     await this.noteShareCaptureHeight();
-    const framesStalled =
-      this.lastOutboundFramesEncoded > 0 &&
-      summary.outboundFramesEncoded > 0 &&
-      summary.outboundFramesEncoded <= this.lastOutboundFramesEncoded;
-    const freezeRose =
-      this.lastInboundFreezeCount >= 0 &&
-      summary.inboundFreezeCount > this.lastInboundFreezeCount;
-    const frozen = framesStalled || freezeRose;
-    this.lastOutboundFramesEncoded = summary.outboundFramesEncoded;
-    this.lastInboundFreezeCount = summary.inboundFreezeCount;
+    // G4: the receiver is judged by the remote stream and the inbound freeze
+    // counter. Using the local stream made a receiver read "no media" while it
+    // was decoding, so a real freeze never surfaced.
+    const activity = evaluateStreamActivity(
+      this.streamActivity,
+      buildShareActivitySample({
+        isSender: Boolean(this.localStreamToPublish),
+        localStream: this.localStreamToPublish,
+        remoteStream: this.remoteShareStream,
+        outboundFramesEncoded: summary.outboundFramesEncoded,
+        inboundFreezeCount: summary.inboundFreezeCount,
+        roomPaused: this.state.roomPaused,
+      }),
+    );
+    this.streamActivity = activity.state;
+    const frozen = activity.frozen;
+    const statsMissing = activity.activity === "unknown";
     let recentInboundLoss = 0;
     if (this.lastInboundPacketsLost >= 0) {
       const lostDelta = summary.inboundPacketsLost - this.lastInboundPacketsLost;
@@ -2217,7 +2580,7 @@ export class App extends React.Component<AppProps, AppState> {
       },
       worstLoss,
       worstRtt,
-      frozen,
+      { frozen, statsMissing },
     );
     this.shareNetworkScale = result.scale;
     this.constrainedRtcSamples = result.constrainedSamples;
@@ -2249,16 +2612,23 @@ export class App extends React.Component<AppProps, AppState> {
   };
 
   noteGuestFragileLink = (weak: boolean) => {
+    const watchEnv = readShareWatchEnv(window);
     if (
-      this.localStreamToPublish ||
-      this.state.screenShareQualityMode !== "auto" ||
-      (!this.playingScreenShare() && !this.playingFileShare())
+      !shouldConsiderFragileAuto({
+        env: watchEnv,
+        hasLocalShare: Boolean(this.localStreamToPublish),
+        playingShare: this.playingScreenShare() || this.playingFileShare(),
+        qualityMode: this.state.screenShareQualityMode,
+      })
     ) {
       return;
     }
+    // Eligible here means phone, tablet or the existing tablet watch layout.
+    // A computer with a fine pointer, the sender and an explicit choice never
+    // reach this point.
     const decision = evaluateFragileAuto(
       this.fragileAuto,
-      isTabletWatchLayout(window.innerWidth, window.innerHeight),
+      isShareAutoEligible(watchEnv),
       weak,
     );
     this.fragileAuto = decision;
@@ -2373,6 +2743,25 @@ export class App extends React.Component<AppProps, AppState> {
       this.localStreamToPublish = stream;
       this.isLocalStreamAFile = false;
       this.watchLocalShareTracks(stream);
+      this.shareAudioDiagnostics.start(
+        "host",
+        useMediaSoup ? "mediasoup-client" : "direct-peer",
+      );
+      this.shareAudioDiagnostics.note(
+        "capture-start",
+        JSON.stringify({
+          audio: stream.getAudioTracks().length,
+          video: stream.getVideoTracks().length,
+        }),
+      );
+      this.noteHostFirstFrame(stream);
+      if (stream.getAudioTracks().length > 0) {
+        this.shareAudioDiagnostics.eventOnce(
+          "audio-track-arrival",
+          "capture",
+        );
+      }
+      this.audioRecoveryBudget = freshAudioRecoveryBudget();
       if (stream.getAudioTracks().length === 0) {
         this.showWarningMessage(
           mode === "handheld"
@@ -2627,6 +3016,16 @@ export class App extends React.Component<AppProps, AppState> {
       if (track.kind === "audio" && this.state.shareAudioMissing) {
         this.setState({ shareAudioMissing: false });
       }
+      if (track.kind === "audio") {
+        this.shareAudioDiagnostics.eventOnce(
+          "audio-track-arrival",
+          "mediasoup",
+        );
+        this.startRemoteAudioMeter(track);
+        this.tryHearLateAudio();
+      } else if (track.kind === "video") {
+        this.noteFirstFrameWhenReady(video);
+      }
       void this.localPlay();
     };
 
@@ -2773,6 +3172,10 @@ export class App extends React.Component<AppProps, AppState> {
       });
     this.localStreamToPublish = undefined;
     this.stopAudioMeter();
+    this.resetRemoteAudioSignal();
+    this.shareAudioDiagnostics.note("share-end", "stopped");
+    this.audioRecoveryBudget = freshAudioRecoveryBudget();
+    this.pendingSoundIntent = false;
     this.remoteShareStream = undefined;
     if (this.consumerConn) {
       this.consumerConn.close();
@@ -2791,6 +3194,7 @@ export class App extends React.Component<AppProps, AppState> {
     this.constrainedRtcSamples = 0;
     this.stableRtcSamples = 0;
     this.shareNetworkScale = 1;
+    this.streamActivity = emptyStreamActivity();
     this.shareCpuConstrained = false;
     this.cpuLimitedRtcSamples = 0;
     this.cpuCleanRtcSamples = 0;
@@ -2804,7 +3208,6 @@ export class App extends React.Component<AppProps, AppState> {
     this.publisherNeedsReset.clear();
     this.lastResyncByViewer = {};
     this.consumerRecreateAttempts = 0;
-    this.audioResyncRequests = 0;
     this.viewerShareQualityMap = {};
     this.isLocalStreamAFile = false;
     this.clearLocalFileObjectUrl();
@@ -2903,6 +3306,12 @@ export class App extends React.Component<AppProps, AppState> {
       return;
     }
     this.audioMeter.start(track, (level) => {
+      if (level > 0.03) {
+        this.shareAudioDiagnostics.eventOnce(
+          "first-audio-signal",
+          "capture-meter",
+        );
+      }
       const fill = this.audioMeterFill.current;
       if (fill) {
         fill.style.width = `${Math.round(level * 100)}%`;
@@ -2977,12 +3386,13 @@ export class App extends React.Component<AppProps, AppState> {
 
   requestSharerResync = (
     sharerId: string,
-    reason: "failed" | "audio" | "video" | "disconnected",
+    reason: "failed" | "audio" | "audio-track" | "video" | "disconnected",
   ) => {
     this.sendSignalSS(sharerId, { resync: true, reason });
   };
 
   resetConsumerConnection = (sharerId: string) => {
+    this.pendingSoundIntent = false;
     const old = this.consumerConn;
     if (old) {
       old.onconnectionstatechange = null;
@@ -2994,6 +3404,7 @@ export class App extends React.Component<AppProps, AppState> {
     }
     this.consumerConn = undefined;
     this.remoteShareStream = undefined;
+    this.resetRemoteAudioSignal();
     this.ensureConsumerConnection(sharerId);
   };
 
@@ -3005,7 +3416,7 @@ export class App extends React.Component<AppProps, AppState> {
       return;
     }
     if (
-      reason === "audio" &&
+      (reason === "audio" || reason === "audio-track") &&
       !stream.getAudioTracks().some((track) => track.readyState === "live")
     ) {
       // Nothing to resend: the share genuinely has no audio. A frozen
@@ -3017,6 +3428,34 @@ export class App extends React.Component<AppProps, AppState> {
       return;
     }
     this.lastResyncByViewer[viewerId] = now;
+    if (reason === "audio-track") {
+      // Keep this viewer's connection and video. Re-add or replace only the
+      // audio track; a full rebuild is reserved for the next recovery step.
+      const pc = this.publisherConns[viewerId];
+      const audio = stream
+        .getAudioTracks()
+        .find((track) => track.readyState === "live");
+      if (
+        !pc ||
+        !audio ||
+        typeof pc.getSenders !== "function" ||
+        typeof pc.addTrack !== "function"
+      ) {
+        return;
+      }
+      const sender = pc.getSenders().find((item) => item.track?.kind === "audio");
+      if (sender && typeof sender.replaceTrack === "function") {
+        void sender.replaceTrack(audio).catch(() => undefined);
+      } else {
+        try {
+          pc.addTrack(audio, stream);
+        } catch {
+          return;
+        }
+        void this.negotiatePublisher(viewerId, pc);
+      }
+      return;
+    }
     const old = this.publisherConns[viewerId];
     if (old) {
       this.releasePublisher(old);
@@ -3027,6 +3466,7 @@ export class App extends React.Component<AppProps, AppState> {
   };
 
   recreateConsumerConnection = (pc: RTCPeerConnection) => {
+    this.pendingSoundIntent = false;
     const state = this.rtcRecovery.get(pc);
     if (state?.timer !== undefined) {
       window.clearTimeout(state.timer);
@@ -3043,6 +3483,7 @@ export class App extends React.Component<AppProps, AppState> {
     }
     this.consumerConn = undefined;
     this.remoteShareStream = undefined;
+    this.resetRemoteAudioSignal();
     if (this.state.roomMedia.includes("@")) {
       return;
     }
@@ -3110,14 +3551,24 @@ export class App extends React.Component<AppProps, AppState> {
   runAudioCheck = async (generation: number) => {
     const sharer = this.state.participants.find((p) => p.isScreenShare);
     const pc = this.consumerConn;
+    const mediaSoup = this.shareConnectionPath() === "mediasoup-client";
     if (
       generation !== this.audioCheckGeneration ||
       !sharer ||
       sharer.id === getOrCreateClientId() ||
-      !pc ||
-      pc.connectionState !== "connected" ||
       (!this.playingScreenShare() && !this.playingFileShare())
     ) {
+      return;
+    }
+    if (!mediaSoup && (!pc || pc.connectionState !== "connected")) {
+      // The one allowed reconnect already happened and the fresh connection
+      // is still not usable: stop and offer the manual retry, without a loop.
+      if (
+        this.audioRecoveryBudget.reconnected &&
+        !this.audioRecoveryBudget.exhausted
+      ) {
+        this.runAudioRecoveryStep("audio", sharer.id);
+      }
       return;
     }
     const video = this.HTMLInterface.getVideoEl();
@@ -3133,6 +3584,8 @@ export class App extends React.Component<AppProps, AppState> {
     const samplesBefore = hasAudio
       ? await this.getInboundAudioSamples()
       : undefined;
+    const unitBefore = this.lastAudioCounterUnit;
+    const trackBefore = this.lastAudioCounterTrackId;
     const framesBefore = sampleVideo
       ? await this.getInboundVideoFrames()
       : undefined;
@@ -3142,26 +3595,70 @@ export class App extends React.Component<AppProps, AppState> {
     if (
       generation !== this.audioCheckGeneration ||
       this.consumerConn !== pc ||
-      pc.connectionState !== "connected"
+      (pc && pc.connectionState !== "connected")
     ) {
       return;
     }
-    const samplesAfter = hasAudio
+    // Re-read media, stream and element after the 1.2 s window. Audio can
+    // arrive while the video is being measured; deciding with the old state
+    // would tear down the connection that just received it.
+    const streamNow = this.remoteShareStream;
+    const videoNow = this.HTMLInterface.getVideoEl();
+    if (streamNow !== stream) {
+      this.scheduleAudioCheck(8_000);
+      return;
+    }
+    const hasVideoNow = Boolean(
+      streamNow?.getVideoTracks().some((track) => track.readyState === "live"),
+    );
+    const hasAudioNow = Boolean(
+      streamNow?.getAudioTracks().some((track) => track.readyState === "live"),
+    );
+    const pausedNow = Boolean(videoNow?.paused);
+    if (hasAudio !== hasAudioNow) {
+      // A late or ended track has no before/after comparison yet.
+      this.scheduleAudioCheck(8_000);
+      return;
+    }
+    const sampleVideoNow = hasVideoNow && !pausedNow;
+    const samplesAfter = hasAudioNow
       ? await this.getInboundAudioSamples()
       : undefined;
-    const framesAfter = sampleVideo
+    const framesAfter = sampleVideoNow
       ? await this.getInboundVideoFrames()
       : undefined;
+    if (
+      generation !== this.audioCheckGeneration ||
+      this.consumerConn !== pc ||
+      !this.state.participants.some((participant) => participant.isScreenShare)
+    ) {
+      return;
+    }
+    if (
+      samplesBefore !== undefined &&
+      samplesAfter !== undefined &&
+      (unitBefore !== this.lastAudioCounterUnit ||
+        trackBefore !== this.lastAudioCounterTrackId)
+    ) {
+      // A counter unit or the track itself changed between reads. The two
+      // numbers are not comparable; wait for a stable pair and keep the budget.
+      this.shareAudioDiagnostics.eventOnce(
+        "stats-unavailable",
+        "counter-or-track-changed",
+      );
+      this.scheduleAudioCheck(8_000);
+      return;
+    }
     const audioDecision = shareAudioNeedsResync({
-      hasLiveVideo: hasVideo,
-      hasLiveAudio: hasAudio,
-      paused,
+      hasLiveVideo: hasVideoNow,
+      hasLiveAudio: hasAudioNow,
+      paused: pausedNow,
       samplesBefore,
       samplesAfter,
     });
     const videoDecision = shareVideoNeedsResync({
-      hasLiveVideo: hasVideo,
-      paused,
+      hasLiveVideo: hasVideoNow,
+      paused: pausedNow,
       framesBefore,
       framesAfter,
     });
@@ -3169,16 +3666,27 @@ export class App extends React.Component<AppProps, AppState> {
     // while the picture is still healthy; a freeze later in the movie has to
     // be able to ask for a resend too.
     if (audioDecision === "wait" && videoDecision !== "resync") {
+      if (hasAudio && (samplesBefore === undefined || samplesAfter === undefined)) {
+        this.shareAudioDiagnostics.eventOnce(
+          "stats-unavailable",
+          "inbound-audio-missing",
+        );
+      }
+      // Unavailable statistics are an unknown state, not a failure: keep the
+      // recovery budget and do not reconnect.
       this.scheduleAudioCheck(8_000);
       return;
     }
     if (audioDecision === "ok" && videoDecision !== "resync") {
-      this.audioResyncRequests = 0;
+      this.resetAudioRecovery();
       if (this.state.shareAudioMissing) {
         this.setState({ shareAudioMissing: false });
       }
       this.scheduleAudioCheck(8_000);
       return;
+    }
+    if (audioDecision === "resync" && hasAudio) {
+      this.shareAudioDiagnostics.eventOnce("stats-stalled", "counter-frozen");
     }
     if (
       audioDecision === "resync" &&
@@ -3187,16 +3695,11 @@ export class App extends React.Component<AppProps, AppState> {
     ) {
       this.setState({ shareAudioMissing: true });
     }
-    if (this.audioResyncRequests >= 4) {
-      this.scheduleAudioCheck(8_000);
-      return;
-    }
     // A frozen picture uses "video" so the sharer still resends when the
     // capture has no audio track. Audio-only recovery stays "audio".
-    this.audioResyncRequests += 1;
-    this.requestSharerResync(
-      sharer.id,
+    this.runAudioRecoveryStep(
       videoDecision === "resync" ? "video" : "audio",
+      sharer.id,
     );
     this.scheduleAudioCheck(8_000);
   };
@@ -3237,6 +3740,13 @@ export class App extends React.Component<AppProps, AppState> {
       if (event.track.kind === "audio" && this.state.shareAudioMissing) {
         this.setState({ shareAudioMissing: false });
       }
+      if (event.track.kind === "audio") {
+        this.shareAudioDiagnostics.eventOnce("audio-track-arrival", "ontrack");
+        this.startRemoteAudioMeter(event.track);
+        this.tryHearLateAudio();
+      } else if (event.track.kind === "video") {
+        this.noteFirstFrameWhenReady(leftVideo);
+      }
       event.track.onunmute = () => {
         if (this.consumerConn === pc && leftVideo.paused) {
           void this.localPlay();
@@ -3250,12 +3760,24 @@ export class App extends React.Component<AppProps, AppState> {
 
   attachRemoteShareStream = (tracks: MediaStreamTrack[]) => {
     const video = this.HTMLInterface.getVideoEl();
+    const previousAudioId = this.remoteShareStream
+      ?.getAudioTracks()
+      .find((track) => track.readyState === "live")?.id;
     const stream = new MediaStream(tracks);
     this.remoteShareStream = stream;
     this.remoteShareAttachedIds = new Set(tracks.map((track) => track.id));
+    const audio = stream
+      .getAudioTracks()
+      .find((track) => track.readyState === "live");
+    if (!audio) {
+      this.resetRemoteAudioSignal();
+    } else if (audio.id !== previousAudioId) {
+      this.startRemoteAudioMeter(audio);
+    }
     if (video) {
       video.removeAttribute("src");
       video.srcObject = stream;
+      this.noteFirstFrameWhenReady(video);
     }
     debugLog(
       `[share-audio] attached stream video=${stream.getVideoTracks().length} audio=${stream.getAudioTracks().length}`,
@@ -3270,15 +3792,21 @@ export class App extends React.Component<AppProps, AppState> {
     }
     try {
       const stats = await pc.getStats();
-      let samples: number | undefined;
+      const reports: Array<{
+        totalSamplesReceived?: unknown;
+        packetsReceived?: unknown;
+      }> = [];
       stats.forEach((report: any) => {
         if (report.type === "inbound-rtp" && report.kind === "audio") {
-          samples =
-            (samples ?? 0) +
-            Number(report.totalSamplesReceived ?? report.packetsReceived ?? 0);
+          reports.push(report);
         }
       });
-      return samples;
+      const reading = readInboundAudioCounter(reports);
+      this.lastAudioCounterUnit = reading?.unit;
+      this.lastAudioCounterTrackId = this.remoteShareStream
+        ?.getAudioTracks()
+        .find((track) => track.readyState === "live")?.id;
+      return reading?.value;
     } catch {
       return undefined;
     }
@@ -3296,8 +3824,11 @@ export class App extends React.Component<AppProps, AppState> {
         if (report.type !== "inbound-rtp" || report.kind !== "video") {
           return;
         }
+        if (report.framesDecoded === undefined || report.framesDecoded === null) {
+          return;
+        }
         const decoded = Number(report.framesDecoded);
-        if (!Number.isFinite(decoded)) {
+        if (!Number.isFinite(decoded) || decoded < 0) {
           return;
         }
         frames = (frames ?? 0) + decoded;
@@ -3328,16 +3859,12 @@ export class App extends React.Component<AppProps, AppState> {
     if (!remoteAudioLooksStalled(false, before, after)) {
       return;
     }
+    this.shareAudioDiagnostics.eventOnce("stats-stalled", "after-tap");
     // A fresh srcObject cannot revive a sender that stopped after F5.
-    // Ask the sharer to open a new connection for us.
+    // Ask the sharer to open a new connection for us, inside the bounded budget.
     const sharer = this.state.participants.find((p) => p.isScreenShare);
-    if (
-      sharer &&
-      sharer.id !== getOrCreateClientId() &&
-      this.audioResyncRequests < 4
-    ) {
-      this.audioResyncRequests += 1;
-      this.requestSharerResync(sharer.id, "audio");
+    if (sharer && sharer.id !== getOrCreateClientId()) {
+      this.runAudioRecoveryStep("audio", sharer.id);
     }
   };
 
@@ -3608,7 +4135,11 @@ export class App extends React.Component<AppProps, AppState> {
 
   hasDuration = () => {
     // Youtube, link, or magnet, etc. Has a defined runtime (not WebRTC)
-    return isHttp(this.state.roomMedia) || isMagnet(this.state.roomMedia);
+    return (
+      isHttp(this.state.roomMedia) ||
+      isMagnet(this.state.roomMedia) ||
+      this.isLocalFileSync()
+    );
   };
 
   playingScreenShare = () => {
@@ -3643,9 +4174,6 @@ export class App extends React.Component<AppProps, AppState> {
     if (fromGesture || this.youtubeSoundUnlocked) {
       this.youtubeSoundUnlocked = true;
       this.YouTubeInterface.setMute(false);
-      if (this.YouTubeInterface.getVolume() === 0) {
-        this.YouTubeInterface.setVolume(1);
-      }
       void this.YouTubeInterface.playVideo();
       this.setState({
         roomPaused: false,
@@ -3665,7 +4193,10 @@ export class App extends React.Component<AppProps, AppState> {
   };
 
   localPlay = async (attempt = 0) => {
+    const action = ++this.playbackEpoch;
     const media = this.state.roomMedia;
+    const current = () => action === this.playbackEpoch &&
+      this.state.roomMedia === media && !this.unmounted;
     if (!media) {
       return;
     }
@@ -3673,13 +4204,21 @@ export class App extends React.Component<AppProps, AppState> {
       this.playRemoteShare();
       return;
     }
+    if (this.isLocalFileSync()) {
+      const leader = this.getLeaderTime();
+      if (leader > 0) {
+        const current = this.Player().getCurrentTime();
+        if (Math.abs(current - leader) > 0.25) {
+          this.Player().seekVideo(leader);
+        }
+      }
+    }
     const canAutoplay = this.state.isAutoPlayable || (await testAutoplay());
+    if (!current()) return;
     this.setState(
       { roomPaused: false, isAutoPlayable: canAutoplay },
       async () => {
-        if (this.state.roomMedia !== media) {
-          return;
-        }
+        if (!current() || this.state.roomPaused) return;
         if (
           !this.state.isAutoPlayable ||
           (this.localStreamToPublish && !this.isLocalStreamAFile)
@@ -3687,15 +4226,18 @@ export class App extends React.Component<AppProps, AppState> {
           debugLog("auto-muting to allow autoplay or screenshare host");
           this.localSetMute(true);
         } else {
-          this.localSetMute(false);
+          this.localSetMute(this.userChoseMuted);
         }
         try {
           await this.Player().playVideo();
         } catch (e: any) {
+          if (!current() || this.state.roomPaused) return;
           if (e?.name === "AbortError" && attempt === 0) {
             // A new srcObject/load interrupted play(); try once more instead
             // of leaving the element paused (muted or not).
-            window.setTimeout(() => void this.localPlay(1), 250);
+            window.setTimeout(() => {
+              if (current() && !this.state.roomPaused) void this.localPlay(1);
+            }, 250);
             return;
           }
           if (
@@ -3722,6 +4264,8 @@ export class App extends React.Component<AppProps, AppState> {
   };
 
   localPause = () => {
+    // A later pause cancels pending autoplay checks, metadata callbacks and retries.
+    this.playbackEpoch++;
     this.remoteSharePlayAttempt += 1;
     this.setState({ roomPaused: true }, async () => {
       this.Player().pauseVideo();
@@ -3734,11 +4278,265 @@ export class App extends React.Component<AppProps, AppState> {
   };
 
   localSetVolume = (volume: number) => {
+    this.userChoseVolumeZero = volume === 0;
+    // Only the slider reaches here: the person chose this level.
+    this.setState({ soundTouchedByPerson: true });
+    if (this.isRemoteShareViewer()) {
+      this.shareAudioDiagnostics.note(
+        "mute-state",
+        volume === 0 ? "intentional-zero" : "audible",
+      );
+    }
     this.Player().setVolume(volume);
     this.refreshControls();
   };
 
-  playRemoteShare = (activateSound = false, retryAbort = true) => {
+  focusVolumeControl = () => {
+    const slider = document.querySelector<HTMLElement>('[role="slider"]');
+    slider?.focus();
+    this.showWarningMessage(
+      "Use o controle de volume para escolher o nível que quiser.",
+      5_000,
+    );
+  };
+
+  shareConnectionPath = (): ShareAudioPath => {
+    return this.state.roomMedia.includes("@")
+      ? "mediasoup-client"
+      : "direct-peer";
+  };
+
+  noteFirstFrameWhenReady = (video: HTMLMediaElement | null) => {
+    if (!video) {
+      return;
+    }
+    // loadeddata means the element has a frame for the attached stream. It is
+    // enough to timestamp the first image without reading any pixel.
+    video.addEventListener(
+      "loadeddata",
+      () => this.shareAudioDiagnostics.eventOnce("first-frame", "element"),
+      { once: true },
+    );
+  };
+
+  noteHostFirstFrame = (stream: MediaStream) => {
+    const track = stream.getVideoTracks()[0];
+    if (!track) {
+      return;
+    }
+    if (track.readyState === "live" && !track.muted) {
+      this.shareAudioDiagnostics.eventOnce("first-frame", "capture-live");
+      return;
+    }
+    track.addEventListener(
+      "unmute",
+      () =>
+        this.shareAudioDiagnostics.eventOnce("first-frame", "capture-unmute"),
+      { once: true },
+    );
+  };
+
+  resetRemoteAudioSignal = () => {
+    this.remoteAudioMeter.stop();
+    this.remoteAudioSignal = "unknown";
+    if (!this.unmounted && this.state.remoteAudioSignal !== "unknown") {
+      this.setState({ remoteAudioSignal: "unknown" });
+    }
+  };
+
+  startRemoteAudioMeter = (track: MediaStreamTrack) => {
+    this.remoteAudioMeter.stop();
+    this.remoteAudioSignal = "unknown";
+    if (!this.unmounted && this.state.remoteAudioSignal !== "unknown") {
+      this.setState({ remoteAudioSignal: "unknown" });
+    }
+    // A real meter over the received track. It is not connected to an output,
+    // so starting it never plays, unmutes or changes the volume.
+    let signal: ReceivedAudioSignal = "unknown";
+    let quietSince = Date.now();
+    this.remoteAudioMeter.start(track, (level) => {
+      if (this.unmounted) {
+        return;
+      }
+      if (level > RECEIVED_AUDIBLE_LEVEL) {
+        quietSince = 0;
+      } else if (!quietSince) {
+        quietSince = Date.now();
+      }
+      const quietForMs = quietSince ? Date.now() - quietSince : 0;
+      const next = nextReceivedAudioSignal(signal, level, quietForMs);
+      if (next !== signal) {
+        signal = next;
+        this.remoteAudioSignal = next;
+        this.setState({ remoteAudioSignal: next });
+      }
+      if (next === "audible") {
+        this.shareAudioDiagnostics.eventOnce(
+          "first-audio-signal",
+          "received-stream",
+        );
+      }
+    });
+  };
+
+  tryHearLateAudio = () => {
+    if (
+      this.userChoseMuted ||
+      (this.userChoseVolumeZero && this.Player().getVolume() === 0)
+    ) {
+      // Respect the viewer's choice; the state notice explains it.
+      this.shareAudioDiagnostics.note(
+        "mute-state",
+        this.userChoseMuted ? "intentional-muted" : "intentional-zero",
+      );
+      return;
+    }
+    const video = this.HTMLInterface.getVideoEl();
+    const stream = this.remoteShareStream;
+    const hasAudio = Boolean(
+      stream?.getAudioTracks().some((track) => track.readyState === "live"),
+    );
+    if (!video || !stream || !hasAudio) {
+      return;
+    }
+    if (!video.muted) {
+      // Already audible; nothing to unlock.
+      this.pendingSoundIntent = false;
+      return;
+    }
+    const intent = consumeSoundIntent(this.pendingSoundIntent);
+    this.pendingSoundIntent = intent.next;
+    if (!intent.shouldAttempt) {
+      // No one asked to hear this transmission. Leave muted and volume
+      // untouched; only offer the visible tap.
+      this.shareAudioDiagnostics.note("mute-state", "inherited-mute");
+      if (this.state.soundPromptMedia !== this.state.roomMedia) {
+        this.setState({ soundPromptMedia: this.state.roomMedia });
+      }
+      return;
+    }
+    // The viewer tapped before the track existed: try once, inside that intent.
+    this.playRemoteShare(true, false, true);
+  };
+
+  handleStageTap = () => {
+    if (!this.isRemoteShareViewer()) {
+      this.roomTogglePlay();
+      return;
+    }
+    const stream = this.HTMLInterface.getVideoEl()
+      ?.srcObject as MediaStream | null;
+    const hasAudio = Boolean(
+      stream?.getAudioTracks().some((track) => track.readyState === "live"),
+    );
+    if (!hasAudio) {
+      // The guest asked to hear before the track exists. Remember it and try
+      // again when the audio arrives; never raise the volume by ourselves.
+      this.pendingSoundIntent = true;
+      this.shareAudioDiagnostics.note("sound-intent", "before-track");
+      return;
+    }
+    this.activateSound();
+  };
+
+  resetAudioRecovery = () => {
+    this.audioRecoveryBudget = freshAudioRecoveryBudget();
+    if (this.state.audioRecoveryExhausted) {
+      this.setState({ audioRecoveryExhausted: false });
+    }
+  };
+
+  reconnectViewerConnection = (sharerId: string) => {
+    this.pendingSoundIntent = false;
+    if (this.mediasoupSubSocket) {
+      // Media-client path: drop only the viewer subscription and resubscribe
+      // to the existing producers. The host capture is untouched.
+      this.mediasoupSubSocket.close();
+      this.mediasoupSubSocket = null;
+      void this.setupRTCConnections();
+      return;
+    }
+    // Close this viewer's old connection once. Do not create the replacement
+    // here: the sharer's "reset" signal creates exactly one fresh connection,
+    // instead of closing a just-created one on the same incident.
+    const old = this.consumerConn;
+    if (old) {
+      old.onconnectionstatechange = null;
+      try {
+        old.close();
+      } catch {
+        // already closed
+      }
+    }
+    this.consumerConn = undefined;
+    this.remoteShareStream = undefined;
+    this.resetRemoteAudioSignal();
+    this.requestSharerResync(sharerId, "failed");
+  };
+
+  runAudioRecoveryStep = (
+    reason: "audio" | "video",
+    sharerId: string,
+  ) => {
+    const chosenQuiet =
+      this.userChoseMuted ||
+      (this.userChoseVolumeZero && this.Player().getVolume() === 0);
+    // The person's mute must not block a frozen picture. It only blocks audio.
+    const intentionalMute = reason === "audio" && chosenQuiet;
+    const result = nextAudioRecovery({
+      decision: "resync",
+      shareActive: this.isRemoteShareViewer(),
+      intentionalMute,
+      budget: this.audioRecoveryBudget,
+    });
+    this.audioRecoveryBudget = result.budget;
+    if (result.action === "recover-track") {
+      this.shareAudioDiagnostics.note("recovery-track", reason);
+      if (reason === "audio") {
+        // First step: refresh the received stream in place and ask the sharer
+        // to re-add only the audio track. Never rebuild the connection here.
+        const stream = this.remoteShareStream;
+        if (
+          stream &&
+          typeof this.attachRemoteShareStream === "function"
+        ) {
+          this.attachRemoteShareStream(
+            collectRemoteShareTracks(stream.getTracks(), undefined),
+          );
+          if (typeof this.localPlay === "function") {
+            void this.localPlay();
+          }
+        }
+        this.requestSharerResync(sharerId, "audio-track");
+        return;
+      }
+      // A frozen picture still uses the full sender-side rebuild.
+      this.requestSharerResync(sharerId, "video");
+      return;
+    }
+    if (result.action === "reconnect") {
+      this.shareAudioDiagnostics.note("recovery-reconnect", reason);
+      this.reconnectViewerConnection(sharerId);
+      return;
+    }
+    if (result.action === "give-up") {
+      this.shareAudioDiagnostics.note("recovery-exhausted", reason);
+      if (!this.state.audioRecoveryExhausted) {
+        this.setState({ audioRecoveryExhausted: true });
+      }
+    }
+  };
+
+  retryAudioRecovery = () => {
+    this.resetAudioRecovery();
+    this.recoverRemoteAudio();
+  };
+
+  playRemoteShare = (
+    activateSound = false,
+    retryAbort = true,
+    fromIntent = false,
+  ) => {
     const video = this.HTMLInterface.getVideoEl();
     const stream = this.remoteShareStream;
     const media = this.state.roomMedia;
@@ -3748,15 +4546,41 @@ export class App extends React.Component<AppProps, AppState> {
     const hasAudio = stream.getAudioTracks().some(
       (track) => track.readyState === "live",
     );
+    if (this.userChoseMuted) video.muted = true;
     if (activateSound) {
+      if (!fromIntent) {
+        // A fresh user gesture records the intent.
+        this.pendingSoundIntent = !this.userChoseMuted;
+      }
       if (!hasAudio) {
+        // Keep the intent. The ontrack handler retries when the audio arrives.
+        return;
+      }
+      if (this.userChoseMuted) {
+        // The user's mute wins over "Ativar som"; only the mute button clears it.
+        this.shareAudioDiagnostics.note("mute-state", "intentional-muted");
+        return;
+      }
+      if (this.userChoseVolumeZero && video.volume === 0) {
+        // Never raise a volume the viewer chose to keep at zero.
+        this.shareAudioDiagnostics.note("mute-state", "intentional-zero");
         return;
       }
       video.muted = false;
-      if (video.volume === 0) {
-        video.volume = 1;
-      }
+      // Never change the level: the tap asks for sound, not for a volume.
+      // A zero device volume gets the visible, actionable notice below.
     }
+    this.lastSharePlayError = undefined;
+    this.shareAudioDiagnostics.note(
+      "play-attempt",
+      JSON.stringify({
+        activateSound,
+        hasAudio,
+        muted: video.muted,
+        volume: video.volume,
+        paused: video.paused,
+      }),
+    );
     const attempt = ++this.remoteSharePlayAttempt;
     const isCurrent = () =>
       attempt === this.remoteSharePlayAttempt &&
@@ -3770,10 +4594,18 @@ export class App extends React.Component<AppProps, AppState> {
         if (!isCurrent()) {
           return;
         }
+        this.shareAudioDiagnostics.note("play-result", "ok");
+        const showPrompt =
+          hasAudio && video.muted && !this.userChoseMuted;
+        if (!video.muted) {
+          this.pendingSoundIntent = false;
+        }
         this.setState({
           roomPaused: false,
-          soundPromptMedia:
-            hasAudio && video.muted ? this.state.soundPromptMedia : "",
+          // An inherited mute (autoplay fallback) gets the visible tap. The
+          // user's own mute/zero-volume never shows this prompt; it gets the
+          // separate state notice.
+          soundPromptMedia: showPrompt ? media : "",
         });
         if (activateSound && !video.muted) {
           void this.verifyRemoteShareAudio();
@@ -3783,13 +4615,20 @@ export class App extends React.Component<AppProps, AppState> {
         if (!isCurrent()) {
           return;
         }
+        this.lastSharePlayError = error.name;
+        this.shareAudioDiagnostics.note("play-result", error.name);
         if (error.name === "AbortError" && retryAbort) {
-          this.playRemoteShare(activateSound, false);
+          this.playRemoteShare(activateSound, false, fromIntent);
         } else if (
           error.name === "NotAllowedError" &&
           hasAudio &&
-          !video.muted
+          !video.muted &&
+          !this.userChoseMuted
         ) {
+          this.shareAudioDiagnostics.note(
+            "autoplay-blocked",
+            "NotAllowedError",
+          );
           video.muted = true;
           this.setState({ soundPromptMedia: media });
           this.playRemoteShare(false, false);
@@ -3806,11 +4645,11 @@ export class App extends React.Component<AppProps, AppState> {
       return;
     }
     if (this.usingYoutube()) {
+      const previousMuted = this.YouTubeInterface.isMuted();
+      const previousVolume = this.YouTubeInterface.getVolume();
       this.youtubeSoundUnlocked = true;
       this.YouTubeInterface.setMute(false);
-      if (this.YouTubeInterface.getVolume() === 0) {
-        this.YouTubeInterface.setVolume(1);
-      }
+      // A tap asks for sound, never for a level: keep the exact volume.
       void this.YouTubeInterface.playVideo();
       if (
         (this.state.roomPaused || this.state.playbackNeedsGesture) &&
@@ -3834,6 +4673,9 @@ export class App extends React.Component<AppProps, AppState> {
           this.usingYoutube() &&
           !this.state.roomPaused
         ) {
+          // The tap did not unlock playback: restore the exact mute/volume.
+          this.YouTubeInterface.setMute(previousMuted);
+          this.YouTubeInterface.setVolume(previousVolume);
           this.youtubeSoundUnlocked = false;
           this.setState({ playbackNeedsGesture: true });
         }
@@ -3844,8 +4686,11 @@ export class App extends React.Component<AppProps, AppState> {
     if (!video) {
       return;
     }
+    if (this.userChoseMuted || (this.userChoseVolumeZero && video.volume === 0)) return;
+    const previousMuted = video.muted;
+    const previousVolume = video.volume;
     video.muted = false;
-    video.volume = 1;
+    // Never choose a volume here; the user's level stays exactly as it was.
     const playPromise = video.play();
     this.setState({
       isAutoPlayable: true,
@@ -3853,9 +4698,13 @@ export class App extends React.Component<AppProps, AppState> {
       roomPaused: false,
     });
     void playPromise?.catch(() => {
-      video.muted = true;
+      // A rejected play must not leave the element changed.
+      video.muted = previousMuted;
+      video.volume = previousVolume;
       this.setState({ isAutoPlayable: false });
-      void video.play().catch(() => undefined);
+      if (previousMuted) {
+        void video.play().catch(() => undefined);
+      }
       this.showWarningMessage("Toque novamente para ativar o som.", 4000);
     });
   };
@@ -3875,7 +4724,39 @@ export class App extends React.Component<AppProps, AppState> {
     });
   };
 
+  currentShareRole = () => {
+    const sharer = this.state.participants.find((p) => p.isScreenShare);
+    const isSender =
+      Boolean(this.localStreamToPublish) || sharer?.id === clientId;
+    const isOwner = Boolean(
+      (this.state.owner && this.state.owner === clientId) ||
+        (this.state.roomLock && this.state.roomLock === clientId),
+    );
+    const liveShare =
+      this.playingScreenShare() ||
+      this.playingFileShare() ||
+      Boolean(this.localStreamToPublish);
+    // The effective role wins: an owner or whoever locked the room, watching
+    // another person's capture, is a receiver and gets the sound help. An
+    // owner without the remote stream keeps no player notice.
+    const isViewer = !isSender && Boolean(this.remoteShareStream) && liveShare;
+    return shareRoleFor({ active: liveShare, isSender, isViewer, isOwner });
+  };
+
+  handleSoundHelp = () => {
+    if (!canShowSoundHelp(this.currentShareRole())) {
+      return;
+    }
+    this.setState({ showSoundDiagnostics: true });
+    // The existing recovery, inside a real click. It keeps a mute or zero
+    // volume the person chose; it only retries a missing/stalled track.
+    if (this.isRemoteShareViewer()) {
+      void this.recoverRemoteAudio();
+    }
+  };
+
   recoverRemoteAudio = async () => {
+    this.audioRecoveryBudget = freshAudioRecoveryBudget();
     const video = this.HTMLInterface.getVideoEl();
     const stream = video?.srcObject as MediaStream | null;
     const hasLiveAudio = stream
@@ -3914,14 +4795,12 @@ export class App extends React.Component<AppProps, AppState> {
     if (!this.haveLock() || this.isPauseDisabled()) {
       return;
     }
+    this.playbackEpoch++;
     const shouldPlay = this.Player().shouldPlay();
     this.suppressYouTubeStateSyncUntil = Date.now() + 1500;
     if (shouldPlay) {
       if (this.usingYoutube()) {
         this.YouTubeInterface.setMute(false);
-        if (this.YouTubeInterface.getVolume() === 0) {
-          this.YouTubeInterface.setVolume(1);
-        }
       }
       void this.Player().playVideo();
       this.socket.emit("CMD:play");
@@ -3932,6 +4811,7 @@ export class App extends React.Component<AppProps, AppState> {
       });
     } else {
       this.Player().pauseVideo();
+      if (this.isLocalFileSync()) this.publishSeek(this.Player().getCurrentTime());
       this.socket.emit("CMD:pause");
       this.setState({ roomPaused: true });
     }
@@ -4051,7 +4931,20 @@ export class App extends React.Component<AppProps, AppState> {
       this.activateSound();
       return;
     }
-    this.localSetMute(!this.Player().isMuted());
+    const nextMuted = !this.Player().isMuted();
+    this.userChoseMuted = nextMuted;
+    // A real mute/unmute action: remember that the person touched the sound.
+    this.setState({ soundTouchedByPerson: true });
+    if (this.isRemoteShareViewer()) {
+      // This is a real user action: remember it as the viewer's choice. An
+      // autoplay fallback never passes through here.
+      this.pendingSoundIntent = !nextMuted;
+      this.shareAudioDiagnostics.note(
+        "mute-state",
+        nextMuted ? "intentional-muted" : "audible",
+      );
+    }
+    this.localSetMute(nextMuted);
   };
 
   isPictureInPictureSupported = () => {
@@ -4110,6 +5003,16 @@ export class App extends React.Component<AppProps, AppState> {
   };
 
   roomSetMedia = (value: string) => {
+    if (this.isLocalFileSync()) {
+      if (value === "") {
+        this.stopLocalFileSync();
+        return;
+      }
+      this.showWarningMessage(
+        "Feche o arquivo local desta pessoa antes de abrir outra mídia na sala.",
+      );
+      return;
+    }
     if (!isAllowedRoomMedia(value)) {
       this.showWarningMessage("Este link não pode ser reproduzido na sala.");
       return;
@@ -4172,6 +5075,87 @@ export class App extends React.Component<AppProps, AppState> {
       this.socket.emit("CMD:nameColor", { value: nextColor });
     }
     window.localStorage.setItem(NAME_COLOR_STORAGE_KEY, nextColor);
+  };
+
+  updateAvatarColor = (color: string) => {
+    const nextColor = normalizeAvatarColor(color);
+    this.setState((prevState) => ({
+      myAvatarColor: nextColor,
+      avatarColorMap: {
+        ...prevState.avatarColorMap,
+        [clientId]: nextColor,
+      },
+    }));
+    if (this.socket?.connected) {
+      this.socket.emit("CMD:avatarColor", { value: nextColor });
+    }
+    if (nextColor) {
+      window.localStorage.setItem("watchparty-avatar-color", nextColor);
+    } else {
+      window.localStorage.removeItem("watchparty-avatar-color");
+    }
+  };
+
+  openProfileTab = () => {
+    this.setState((state) => ({
+      profileTabOpen: true,
+      showPeopleColumn: false,
+      profileDraft:
+        state.profileDraftDirty && state.profileDraft
+          ? state.profileDraft
+          : {
+              name: state.myName || DEFAULT_CHAT_NAME,
+              nameColor: state.myNameColor,
+              avatarColor: state.myAvatarColor,
+            },
+    }));
+  };
+
+  changeProfileDraft = (patch: {
+    name?: string;
+    nameColor?: string;
+    avatarColor?: string;
+  }) => {
+    this.setState((state) => {
+      const current = state.profileDraft ?? {
+        name: state.myName || DEFAULT_CHAT_NAME,
+        nameColor: state.myNameColor,
+        avatarColor: state.myAvatarColor,
+      };
+      return {
+        profileDraft: { ...current, ...patch },
+        profileDraftDirty: true,
+      };
+    });
+  };
+
+  saveProfile = () => {
+    const draft = this.state.profileDraft;
+    if (!draft) {
+      return;
+    }
+    const name = normalizeDisplayName(draft.name) || DEFAULT_CHAT_NAME;
+    const nameColor = normalizeNameColor(draft.nameColor);
+    const avatarColor = normalizeAvatarColor(draft.avatarColor);
+    // Same methods the existing settings use, one event after the other.
+    this.updateName(name, { forceFallback: true });
+    this.updateNameColor(nameColor);
+    this.updateAvatarColor(avatarColor);
+    this.setState({
+      profileDraft: { name, nameColor, avatarColor },
+      profileDraftDirty: false,
+    });
+  };
+
+  cancelProfile = () => {
+    this.setState((state) => ({
+      profileDraft: {
+        name: state.myName || DEFAULT_CHAT_NAME,
+        nameColor: state.myNameColor,
+        avatarColor: state.myAvatarColor,
+      },
+      profileDraftDirty: false,
+    }));
   };
 
   updatePicture = (url: string) => {
@@ -4444,6 +5428,125 @@ export class App extends React.Component<AppProps, AppState> {
         ?.getAudioTracks()
         .some((track) => track.readyState === "live"),
     );
+    const isRemoteShareViewer = Boolean(
+      sharer &&
+        sharer.id !== selfId &&
+        (this.playingScreenShare() || this.playingFileShare()),
+    );
+    const shareRole = this.currentShareRole();
+    const soundHelpVisible = canShowSoundHelp(shareRole);
+    const stageSoundVisible = stageShowsSoundState(shareRole);
+    const showPlaybackAudioNotices = soundHelpVisible || shareRole === "idle";
+    const detailsVisible = shouldShowRoomDetails({
+      dev: import.meta.env.DEV,
+      mode: import.meta.env.MODE,
+      search: window.location.search,
+    });
+    const profileDraft = this.state.profileDraft ?? {
+      name: this.state.myName || DEFAULT_CHAT_NAME,
+      nameColor: this.state.myNameColor,
+      avatarColor: this.state.myAvatarColor,
+    };
+    const profilePreviewName =
+      normalizeDisplayName(profileDraft.name) || DEFAULT_CHAT_NAME;
+    const profilePreviewColor = getReadableNameColor(profileDraft.nameColor);
+    const profilePreviewAvatar = avatarDataUri(
+      profilePreviewName,
+      profileDraft.avatarColor || `#${getColorForStringHex(selfId)}`,
+    );
+    const hasLiveRemoteAudio = Boolean(
+      this.remoteShareStream
+        ?.getAudioTracks()
+        .some((track) => track.readyState === "live"),
+    );
+    const localAudioChoice = classifyLocalAudioChoice({
+      muted: this.Player().isMuted(),
+      volume: this.Player().getVolume(),
+      userMuted: this.userChoseMuted,
+      userVolumeZero: this.userChoseVolumeZero,
+    });
+    const volumeAttention =
+      showPlaybackAudioNotices &&
+      Boolean(this.state.roomMedia) &&
+      volumeNeedsAttention({
+        muted: this.Player().isMuted(),
+        volume: this.Player().getVolume(),
+        userVolumeZero: this.userChoseVolumeZero,
+      });
+    const receivedAudioSignal: ReceivedAudioSignal = isRemoteShareViewer
+      ? this.state.remoteAudioSignal
+      : "unknown";
+    const measuredRemoteLevel: number | null = isRemoteShareViewer
+      ? receivedAudioSignal === "audible"
+        ? 1
+        : receivedAudioSignal === "silent"
+          ? 0
+          : null
+      : null;
+    const sourceHasAudio: boolean | null | undefined =
+      this.localStreamToPublish
+        ? hasShareAudio
+        : isRemoteShareViewer
+          ? receivedAudioSignal === "audible"
+            ? true
+            : receivedAudioSignal === "silent"
+              ? false
+              : null
+          : undefined;
+    const audioState = resolveAudioState({
+      playing: !this.state.roomPaused,
+      blocked:
+        this.state.soundPromptMedia === this.state.roomMedia ||
+        this.state.playbackNeedsGesture,
+      idle: !this.state.roomMedia,
+      muted: this.Player().isMuted(),
+      volume: this.Player().getVolume(),
+      touchByPerson: this.state.soundTouchedByPerson,
+      // Only a real meter can confirm sound; a track or a URL is not a level.
+      level: measuredRemoteLevel,
+    });
+    // A zero device volume must not become a useless "Ativar som"; the precise
+    // volume notice below owns that state.
+    const soundForStage: AudioState = volumeAttention
+      ? { kind: "silent" }
+      : audioState;
+    const stageSound: AudioState = stageSoundVisible
+      ? soundForStage
+      : { kind: "idle" };
+    // A stable parent keeps the same video node, object URL and chosen mute across sources.
+    const useStage = this.usePlayerStage;
+    const sourceKind: RoomDetails["source"]["kind"] = this.isLocalFileSync()
+      ? "file"
+      : this.playingScreenShare()
+        ? "screen"
+        : this.playingFileShare()
+          ? "file"
+          : this.usingYoutube()
+            ? "youtube"
+            : "none";
+    const roomDetails: RoomDetails = {
+      source: {
+        kind: sourceKind,
+        owner: sharer ? this.state.nameMap[sharer.id] : undefined,
+        hasAudio: sourceHasAudio,
+      },
+      sending: {
+        active: Boolean(this.localStreamToPublish),
+        audioTrack: hasShareAudio,
+        bitrateKbps: null,
+      },
+      receiving: {
+        active: Boolean(this.remoteShareStream),
+        connected: Boolean(sharer),
+        bitrateKbps: null,
+      },
+      playback: {
+        playing: !this.state.roomPaused,
+        audio: audioState,
+        volumePct: Math.round(this.Player().getVolume() * 100),
+      },
+      connection: { rttMs: null, packetLossPct: null },
+    };
     const controls = (
       <Controls
         muted={this.Player().isMuted()}
@@ -4464,11 +5567,14 @@ export class App extends React.Component<AppProps, AppState> {
         showCountdownControl={canTriggerCountdown}
         countdownInProgress={this.state.countdownInProgress}
         onStartCountdown={this.startCountdown}
-        showAudioRecovery={Boolean(
-          sharer &&
-            sharer.id !== selfId &&
-            (this.playingScreenShare() || this.playingFileShare()),
-        )}
+        showAudioRecovery={
+          !useStage &&
+          Boolean(
+            sharer &&
+              sharer.id !== selfId &&
+              (this.playingScreenShare() || this.playingFileShare()),
+          )
+        }
         onRecoverAudio={this.recoverRemoteAudio}
         showTransportControls={Boolean(
           this.state.roomMedia &&
@@ -4489,6 +5595,191 @@ export class App extends React.Component<AppProps, AppState> {
           this.setYouTubeCaptionsEnabled(!this.state.youtubeCaptionsEnabled)
         }
       />
+    );
+    const playerMedia = (
+      <>
+        {this.state.countdownVisible && (
+          <div className={styles.countdownOverlay}>
+            <div
+              className={`${styles.countdownText} ${
+                this.state.countdownText === "PLAY!"
+                  ? styles.countdownTextPlay
+                  : ""
+              }`}
+            >
+              {this.state.countdownText}
+            </div>
+          </div>
+        )}
+        {(this.state.loading ||
+          !this.state.roomMedia ||
+          this.state.nonPlayableMedia) &&
+          !this.state.isLiveStream && (
+            <div
+              id="loader"
+              className={`${styles.videoContent} ${styles.flexCenter} ${styles.emptyStage}`}
+            >
+              {this.state.loading && (
+                <div className={`${styles.flexCenter} ${styles.loaderStack}`}>
+                  <Loader />
+                  <div>{""}</div>
+                </div>
+              )}
+              {!this.state.loading &&
+                !this.state.roomMedia &&
+                !this.localStreamToPublish &&
+                !sharer && (
+                  <div className={styles.emptyStateCard}>
+                    <div className={styles.emptyStatePulse} aria-hidden="true">
+                      <div className={styles.emptyStatePulseIcon}>▶</div>
+                    </div>
+                    <div className={styles.emptyStateTitle}>
+                      Inicie uma transmissão
+                    </div>
+                    <div className={styles.emptyStateSubtitle}>
+                      Cole um link do YouTube, compartilhe a tela ou envie um
+                      arquivo.
+                    </div>
+                    <div className={styles.emptyActions}>
+                      <Button
+                        data-testid="empty-screenshare-button"
+                        className={styles.emptyActionButton}
+                        color="webgold"
+                        disabled={!this.haveLock()}
+                        onClick={() =>
+                          this.setState({ isScreenShareModalOpen: true })
+                        }
+                        leftSection={<IconScreenShare />}
+                      >
+                        {t("screenshare")}
+                      </Button>
+                      <Button
+                        data-testid="empty-file-button"
+                        className={styles.emptyActionButton}
+                        color="webgold"
+                        disabled={!this.haveLock()}
+                        onClick={() =>
+                          this.setState({ isFileShareModalOpen: true })
+                        }
+                        leftSection={<IconFile />}
+                      >
+                        Arquivo
+                      </Button>
+                      <Button
+                        data-testid="empty-local-file-button"
+                        className={styles.emptyActionButton}
+                        color="gray"
+                        onClick={() => void this.startLocalFileSync()}
+                        leftSection={<IconFile />}
+                      >
+                        Arquivo local (sem envio)
+                      </Button>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="empty-surprise-button"
+                      className={styles.emptySurpriseButton}
+                      disabled={!this.haveLock()}
+                      onClick={() =>
+                        this.setState({ isSurpriseModalOpen: true })
+                      }
+                    >
+                      Não sabe o que assistir? ✦ Me surpreenda
+                    </button>
+                  </div>
+                )}
+              {!this.state.loading && this.state.nonPlayableMedia && (
+                <Alert
+                  color="red"
+                  title="Não foi possível reproduzir este vídeo"
+                >
+                  Confira o link, tente outro vídeo ou compartilhe a tela.
+                </Alert>
+              )}
+            </div>
+          )}
+        <iframe
+          style={{
+            display: this.usingYoutube() && !this.state.loading ? "block" : "none",
+          }}
+          title="YouTube"
+          id="leftYt"
+          className={styles.videoContent}
+          allowFullScreen
+          frameBorder="0"
+          allow="autoplay"
+          src="https://www.youtube.com/embed/?enablejsapi=1&controls=0&rel=0&playsinline=1&vq=hd1080&cc_load_policy=0&iv_load_policy=3"
+        />
+        <video
+          style={{
+            display:
+              (this.usingNative() && !this.state.loading) ||
+              this.state.fullScreen
+                ? "block"
+                : "none",
+            width: "100%",
+            maxHeight: VIDEO_MAX_HEIGHT_CSS,
+          }}
+          id="leftVideo"
+          onEnded={(e) => this.onVideoEnded(e.currentTarget.src)}
+          onError={(e) => {
+            const video = e.currentTarget;
+            if (
+              this.usingNative() &&
+              this.state.roomMedia &&
+              video.getAttribute("src") &&
+              video.error &&
+              video.error.code !== MediaError.MEDIA_ERR_ABORTED
+            ) {
+              this.setState({ loading: false, nonPlayableMedia: true });
+            }
+          }}
+          playsInline
+          onClick={this.handleStageTap}
+        ></video>
+        {Boolean(this.state.total) && (
+          <div className={styles.downloadStats}>
+            {Math.min((this.state.downloaded / this.state.total) * 100, 100).toFixed(
+              2,
+            ) +
+              "% - " +
+              formatSpeed(this.state.speed) +
+              " - " +
+              this.state.connections +
+              " conexões"}
+          </div>
+        )}
+      </>
+    );
+    const legacyWatchPrompt = ((this.state.soundPromptMedia ===
+      this.state.roomMedia &&
+      Boolean(this.state.roomMedia)) ||
+      this.state.playbackNeedsGesture) && (
+      <div
+        className={styles.watchPrompt}
+        onClick={() => this.activateSound()}
+      >
+        <div className={styles.soundPrompt}>
+          <Button
+            className={styles.soundPromptButton}
+            onClick={(event) => {
+              event.stopPropagation();
+              this.activateSound();
+            }}
+            leftSection={<IconVolume />}
+            size="xl"
+          >
+            {this.state.soundPromptMedia === this.state.roomMedia
+              ? "Ativar som"
+              : "Toque para assistir"}
+          </Button>
+          <div className={styles.soundPromptHint}>
+            {this.state.soundPromptMedia === this.state.roomMedia
+              ? "Toque para ouvir a transmissão"
+              : "Toque para acompanhar a sala"}
+          </div>
+        </div>
+      </div>
     );
     return (
       <React.Fragment>
@@ -4827,38 +6118,28 @@ export class App extends React.Component<AppProps, AppState> {
                             <span className={styles.liveShareDot} />
                             <span className={styles.liveShareLabel}>AO VIVO</span>
                             <span className={styles.liveShareOwner}>
-                              Tela de{" "}
+                              {this.playingFileShare()
+                                ? "Arquivo de "
+                                : "Tela de "}
                               {this.state.nameMap[sharer!.id] || "Participante"}
                             </span>
                           </div>
                         )}
-                        {this.localStreamToPublish &&
-                          !this.isLocalStreamAFile &&
-                          this.playingScreenShare() && (
-                            <div
-                              className={styles.audioMeter}
-                              title={
-                                hasShareAudio
-                                  ? "Nível do áudio transmitido"
-                                  : "A captura não inclui áudio"
-                              }
-                            >
-                              <span className={styles.audioMeterLabel}>
-                                {hasShareAudio ? "Áudio" : "Sem áudio"}
-                              </span>
-                              {hasShareAudio && (
-                                <span className={styles.audioMeterTrack}>
-                                  <span
-                                    ref={this.audioMeterFill}
-                                    className={styles.audioMeterFill}
-                                  />
-                                </span>
-                              )}
-                            </div>
-                          )}
                       </div>
                     )}
-                    {this.state.shareAudioMissing &&
+                    {showsCaptureAudioGuidance(shareRole) && !hasShareAudio && (
+                      <div
+                        className={styles.shareAudioBanner}
+                        role="status"
+                        data-testid="capture-audio-guidance"
+                      >
+                        {this.isLocalStreamAFile
+                          ? "O arquivo transmitido está sem áudio. Escolha um arquivo com som para a sala ouvir."
+                          : "A captura está sem áudio. Ao compartilhar a tela, marque “Compartilhar áudio da aba” para a sala ouvir."}
+                      </div>
+                    )}
+                    {soundHelpVisible &&
+                      this.state.shareAudioMissing &&
                       this.playingScreenShare() &&
                       Boolean(sharer && sharer.id !== selfId) &&
                       !this.remoteShareStream
@@ -4869,203 +6150,73 @@ export class App extends React.Component<AppProps, AppState> {
                           compartilha marcar “Compartilhar áudio”.
                         </div>
                       )}
-                    {this.state.countdownVisible && (
-                      <div className={styles.countdownOverlay}>
+                    {soundHelpVisible &&
+                      localAudioChoice !== "audible" && (
                         <div
-                          className={`${styles.countdownText} ${
-                            this.state.countdownText === "PLAY!"
-                              ? styles.countdownTextPlay
-                              : ""
-                          }`}
+                          className={`${styles.shareAudioBanner} ${styles.localAudioBanner}`}
+                          role="status"
+                          data-testid="local-audio-choice"
                         >
-                          {this.state.countdownText}
-                        </div>
-                      </div>
-                    )}
-                    {(this.state.loading ||
-                      !this.state.roomMedia ||
-                      this.state.nonPlayableMedia) &&
-                      !this.state.isLiveStream && (
-                        <div
-                          id="loader"
-                          className={`${styles.videoContent} ${styles.flexCenter} ${styles.emptyStage}`}
-                        >
-                          {this.state.loading && (
-                            <div
-                              className={`${styles.flexCenter} ${styles.loaderStack}`}
-                            >
-                              <Loader />
-                              <div>
-                                {false
-                                  ? false
-                                    ? "Iniciando navegador virtual. Isso pode levar até 1 minuto."
-                                    : "Navegador virtual temporariamente indisponível."
-                                  : ""}
-                              </div>
-                            </div>
-                          )}
-                          {!this.state.loading &&
-                            !this.state.roomMedia &&
-                            !this.localStreamToPublish &&
-                            !sharer && (
-                              <div className={styles.emptyStateCard}>
-                                <div
-                                  className={styles.emptyStatePulse}
-                                  aria-hidden="true"
-                                >
-                                  <div className={styles.emptyStatePulseIcon}>
-                                    ▶
-                                  </div>
-                                </div>
-                                <div className={styles.emptyStateTitle}>
-                                  Inicie uma transmissão
-                                </div>
-                                <div className={styles.emptyStateSubtitle}>
-                                  Cole um link do YouTube, compartilhe a tela ou
-                                  envie um arquivo.
-                                </div>
-                                <div className={styles.emptyActions}>
-                                  <Button
-                                    data-testid="empty-screenshare-button"
-                                    className={styles.emptyActionButton}
-                                    color="webgold"
-                                    disabled={!this.haveLock()}
-                                    onClick={() => {
-                                      this.setState({
-                                        isScreenShareModalOpen: true,
-                                      });
-                                    }}
-                                    leftSection={<IconScreenShare />}
-                                  >
-                                    {t("screenshare")}
-                                  </Button>
-                                  <Button
-                                    data-testid="empty-file-button"
-                                    className={styles.emptyActionButton}
-                                    color="webgold"
-                                    disabled={!this.haveLock()}
-                                    onClick={() => {
-                                      this.setState({
-                                        isFileShareModalOpen: true,
-                                      });
-                                    }}
-                                    leftSection={<IconFile />}
-                                  >
-                                    Arquivo
-                                  </Button>
-                                </div>
-                                <button
-                                  type="button"
-                                  data-testid="empty-surprise-button"
-                                  className={styles.emptySurpriseButton}
-                                  disabled={!this.haveLock()}
-                                  onClick={() =>
-                                    this.setState({ isSurpriseModalOpen: true })
-                                  }
-                                >
-                                  Não sabe o que assistir? ✦ Me surpreenda
-                                </button>
-                              </div>
-                            )}
-                          {!this.state.loading &&
-                            this.state.nonPlayableMedia && (
-                              <Alert
-                                color="red"
-                                title="Não foi possível reproduzir este vídeo"
-                              >
-                                Confira o link, tente outro vídeo ou compartilhe a tela.
-                              </Alert>
-                            )}
+                          {localAudioChoice === "intentional-muted"
+                            ? "Você silenciou este player. O som continua desligado até você ativar."
+                            : "O volume do player está em zero. Ajuste no controle de volume quando quiser ouvir."}
                         </div>
                       )}
-                    <iframe
-                      style={{
-                        display:
-                          this.usingYoutube() && !this.state.loading
-                            ? "block"
-                            : "none",
-                      }}
-                      title="YouTube"
-                      id="leftYt"
-                      className={styles.videoContent}
-                      allowFullScreen
-                      frameBorder="0"
-                      allow="autoplay"
-                      src="https://www.youtube.com/embed/?enablejsapi=1&controls=0&rel=0&playsinline=1&vq=hd1080&cc_load_policy=0&iv_load_policy=3"
-                    />
-                    <video
-                      style={{
-                        display:
-                          (this.usingNative() && !this.state.loading) ||
-                          this.state.fullScreen
-                            ? "block"
-                            : "none",
-                        width: "100%",
-                        maxHeight: VIDEO_MAX_HEIGHT_CSS,
-                      }}
-                      id="leftVideo"
-                      onEnded={(e) => this.onVideoEnded(e.currentTarget.src)}
-                      onError={(e) => {
-                        const video = e.currentTarget;
-                        if (
-                          this.usingNative() && this.state.roomMedia &&
-                          video.getAttribute("src") && video.error &&
-                          video.error.code !== MediaError.MEDIA_ERR_ABORTED
-                        ) {
-                          this.setState({ loading: false, nonPlayableMedia: true });
-                        }
-                      }}
-                      playsInline
-                      onClick={this.roomTogglePlay}
-                    ></video>
-                    {((this.state.soundPromptMedia === this.state.roomMedia &&
-                      Boolean(this.state.roomMedia)) ||
-                      this.state.playbackNeedsGesture) && (
+                    {volumeAttention && (
                       <div
-                        className={styles.watchPrompt}
-                        onClick={() => this.activateSound()}
+                        className={`${styles.shareAudioBanner} ${styles.volumeAudioBanner}`}
+                        role="alert"
+                        data-testid="volume-needs-attention"
                       >
-                        <div className={styles.soundPrompt}>
-                          <Button
-                            className={styles.soundPromptButton}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              this.activateSound();
-                            }}
-                            leftSection={<IconVolume />}
-                            size="xl"
+                        O som está ligado, mas o volume do player está em zero.{" "}
+                        <button
+                          type="button"
+                          className={styles.shareAudioRetry}
+                          onClick={this.focusVolumeControl}
+                        >
+                          Ajustar volume
+                        </button>
+                      </div>
+                    )}
+                    {soundHelpVisible &&
+                      this.state.audioRecoveryExhausted && (
+                        <div
+                          className={`${styles.shareAudioBanner} ${styles.localAudioBanner}`}
+                          role="alert"
+                          data-testid="audio-recovery-exhausted"
+                        >
+                          O som não voltou sozinho.{" "}
+                          <button
+                            type="button"
+                            className={styles.shareAudioRetry}
+                            onClick={this.retryAudioRecovery}
                           >
-                            {this.state.soundPromptMedia ===
-                            this.state.roomMedia
-                              ? "Ativar som"
-                              : "Toque para assistir"}
-                          </Button>
-                          <div className={styles.soundPromptHint}>
-                            {this.state.soundPromptMedia ===
-                            this.state.roomMedia
-                              ? "Toque para ouvir a transmissão"
-                              : "Toque para acompanhar a sala"}
-                          </div>
+                            Tentar de novo
+                          </button>
                         </div>
-                      </div>
-                    )}
-                    {Boolean(this.state.total) && (
-                      <div className={styles.downloadStats}>
-                        {Math.min(
-                          (this.state.downloaded / this.state.total) * 100,
-                          100,
-                        ).toFixed(2) +
-                          "% - " +
-                          formatSpeed(this.state.speed) +
-                          " - " +
-                          this.state.connections +
-                          " conexões"}
-                      </div>
-                    )}
-                    {/* Inside the player box so the controls stay pinned to
-                        the video even when the chat is laid out below it. */}
-                    {this.state.roomMedia && (
-                      <div className={styles.controlsDock}>{controls}</div>
+                      )}
+                    {useStage ? (
+                      <PlayerStage
+                        className={styles.playerStageInRoom}
+                        label="Filme da sala"
+                        media={<>{playerMedia}</>}
+                        controls={this.state.roomMedia ? controls : null}
+                        playing={!this.state.roomPaused}
+                        sound={stageSound}
+                        onActivateSound={() => this.activateSound()}
+                        onSoundHelp={
+                          soundHelpVisible ? this.handleSoundHelp : undefined
+                        }
+                        showFullscreen={false}
+                      />
+                    ) : (
+                      <>
+                        {playerMedia}
+                        {legacyWatchPrompt}
+                        {this.state.roomMedia && (
+                          <div className={styles.controlsDock}>{controls}</div>
+                        )}
+                      </>
                     )}
                   </div>
                   <div className={styles.chatDock}>
@@ -5084,6 +6235,7 @@ export class App extends React.Component<AppProps, AppState> {
                               return {
                                 showChatColumn: true,
                                 showPeopleColumn: false,
+                                profileTabOpen: false,
                                 unreadCount: 0,
                               };
                             })
@@ -5115,14 +6267,19 @@ export class App extends React.Component<AppProps, AppState> {
                           <button
                             type="button"
                             className={`${styles.chatPanelTab} ${
-                              !this.state.showPeopleColumn
+                              !this.state.showPeopleColumn &&
+                              !this.state.profileTabOpen
                                 ? styles.chatPanelTabActive
                                 : ""
                             }`}
-                            aria-pressed={!this.state.showPeopleColumn}
+                            aria-pressed={
+                              !this.state.showPeopleColumn &&
+                              !this.state.profileTabOpen
+                            }
                             onClick={() =>
                               this.setState({
                                 showPeopleColumn: false,
+                                profileTabOpen: false,
                                 unreadCount: 0,
                               })
                             }
@@ -5132,18 +6289,35 @@ export class App extends React.Component<AppProps, AppState> {
                           <button
                             type="button"
                             className={`${styles.chatPanelTab} ${
-                              this.state.showPeopleColumn
+                              this.state.showPeopleColumn &&
+                              !this.state.profileTabOpen
                                 ? styles.chatPanelTabActive
                                 : ""
                             }`}
-                            aria-pressed={this.state.showPeopleColumn}
+                            aria-pressed={
+                              this.state.showPeopleColumn &&
+                              !this.state.profileTabOpen
+                            }
                             onClick={() =>
                               this.setState({
                                 showPeopleColumn: true,
+                                profileTabOpen: false,
                               })
                             }
                           >
                             Pessoas
+                          </button>
+                          <button
+                            type="button"
+                            className={`${styles.chatPanelTab} ${
+                              this.state.profileTabOpen
+                                ? styles.chatPanelTabActive
+                                : ""
+                            }`}
+                            aria-pressed={this.state.profileTabOpen}
+                            onClick={this.openProfileTab}
+                          >
+                            Perfil
                           </button>
                         </div>
                         <div className={styles.chatPanelActions}>
@@ -5156,6 +6330,7 @@ export class App extends React.Component<AppProps, AppState> {
                                 {
                                   showChatColumn: false,
                                   showPeopleColumn: false,
+                                  profileTabOpen: false,
                                 },
                                 () => {
                                   window.localStorage.setItem(
@@ -5173,8 +6348,13 @@ export class App extends React.Component<AppProps, AppState> {
                         </div>
                       </div>
                       <div className={styles.chatPanelBody}>
-                        {this.state.showPeopleColumn ? (
-                          <div className={styles.peopleList}>
+                        <div
+                          hidden={
+                            !this.state.showPeopleColumn ||
+                            this.state.profileTabOpen
+                          }
+                          className={styles.peopleList}
+                        >
                             {this.state.participants.map((participant) => {
                               const name =
                                 this.state.nameMap[participant.id] ||
@@ -5186,12 +6366,12 @@ export class App extends React.Component<AppProps, AppState> {
                                 getReadableNameColor(
                                   `#${getColorForStringHex(participant.id)}`,
                                 );
+                              const avatarBackground =
+                                this.state.avatarColorMap[participant.id] ||
+                                `#${getColorForStringHex(participant.id)}`;
                               const picture = resolvedPictureUrl(
                                 this.state.pictureMap[participant.id],
-                                getDefaultPicture(
-                                  name,
-                                  getColorForStringHex(participant.id),
-                                ),
+                                getDefaultPicture(name, avatarBackground),
                               );
                               const isSelf = participant.id === selfId;
                               const isOwner =
@@ -5239,12 +6419,176 @@ export class App extends React.Component<AppProps, AppState> {
                                 </div>
                               );
                             })}
+                        </div>
+                        {this.state.profileTabOpen && (
+                          <div
+                            className={styles.profilePane}
+                            data-testid="profile-tab"
+                          >
+                            <div
+                              className={styles.profilePreview}
+                              data-testid="profile-preview"
+                            >
+                              <img
+                                className={styles.profilePreviewAvatar}
+                                src={profilePreviewAvatar}
+                                alt=""
+                                aria-hidden="true"
+                              />
+                              <div className={styles.profilePreviewBody}>
+                                <span
+                                  className={`${styles.profilePreviewName} ${
+                                    profilePreviewColor ? "wc-name-color" : ""
+                                  }`}
+                                  style={
+                                    profilePreviewColor
+                                      ? ({
+                                          "--name-color": profilePreviewColor,
+                                        } as React.CSSProperties)
+                                      : undefined
+                                  }
+                                >
+                                  {profilePreviewName}
+                                </span>
+                                <p className={styles.profilePreviewBubble}>
+                                  Mensagem de exemplo. É assim que seu nome e
+                                  avatar aparecem no chat.
+                                </p>
+                              </div>
+                            </div>
+                            <label className={styles.profileField}>
+                              <span>Nome</span>
+                              <input
+                                className={styles.profileInput}
+                                value={profileDraft.name}
+                                maxLength={40}
+                                autoComplete="nickname"
+                                onChange={(event) =>
+                                  this.changeProfileDraft({
+                                    name: event.currentTarget.value,
+                                  })
+                                }
+                              />
+                            </label>
+                            <fieldset className={styles.profileFieldset}>
+                              <legend>Cor do avatar</legend>
+                              <div className={styles.profileSwatches}>
+                                {AVATAR_COLOR_SAMPLES.map((color) => (
+                                  <label
+                                    key={color}
+                                    className={styles.profileSwatchLabel}
+                                    title={color}
+                                  >
+                                    <input
+                                      className={styles.profileSwatchInput}
+                                      type="radio"
+                                      name="profile-avatar-color"
+                                      value={color}
+                                      aria-label={`Cor do avatar ${color}`}
+                                      checked={
+                                        profileDraft.avatarColor === color
+                                      }
+                                      onChange={() =>
+                                        this.changeProfileDraft({
+                                          avatarColor: color,
+                                        })
+                                      }
+                                    />
+                                    <span
+                                      className={styles.profileSwatch}
+                                      style={{ background: color }}
+                                    />
+                                  </label>
+                                ))}
+                                <label
+                                  className={styles.profileSwatchLabel}
+                                  title="Automática"
+                                >
+                                  <input
+                                    className={styles.profileSwatchInput}
+                                    type="radio"
+                                    name="profile-avatar-color"
+                                    value=""
+                                    aria-label="Cor automática do avatar"
+                                    checked={!profileDraft.avatarColor}
+                                    onChange={() =>
+                                      this.changeProfileDraft({
+                                        avatarColor: "",
+                                      })
+                                    }
+                                  />
+                                  <span
+                                    className={`${styles.profileSwatch} ${styles.profileSwatchAuto}`}
+                                  >
+                                    A
+                                  </span>
+                                </label>
+                              </div>
+                            </fieldset>
+                            <fieldset className={styles.profileFieldset}>
+                              <legend>Cor do nome</legend>
+                              <div className={styles.profileSwatches}>
+                                {NAME_COLOR_SAMPLES.map((color) => (
+                                  <label
+                                    key={color}
+                                    className={styles.profileSwatchLabel}
+                                    title={color}
+                                  >
+                                    <input
+                                      className={styles.profileSwatchInput}
+                                      type="radio"
+                                      name="profile-name-color"
+                                      value={color}
+                                      aria-label={`Cor do nome ${color}`}
+                                      checked={
+                                        normalizeNameColor(
+                                          profileDraft.nameColor,
+                                        ) === color
+                                      }
+                                      onChange={() =>
+                                        this.changeProfileDraft({
+                                          nameColor: color,
+                                        })
+                                      }
+                                    />
+                                    <span
+                                      className={styles.profileSwatch}
+                                      style={{ background: color }}
+                                    />
+                                  </label>
+                                ))}
+                              </div>
+                            </fieldset>
+                            <div className={styles.profileActions}>
+                              <button
+                                type="button"
+                                className={styles.profileSave}
+                                onClick={this.saveProfile}
+                              >
+                                Salvar
+                              </button>
+                              <button
+                                type="button"
+                                className={styles.profileCancel}
+                                onClick={this.cancelProfile}
+                              >
+                                Cancelar
+                              </button>
+                            </div>
                           </div>
-                        ) : (
+                        )}
+                        <div
+                          className={styles.chatTabPane}
+                          hidden={
+                            this.state.showPeopleColumn ||
+                            this.state.profileTabOpen
+                          }
+                        >
                           <Chat
                             chat={this.state.chat}
                             nameMap={this.state.nameMap}
                             nameColorMap={this.state.nameColorMap}
+                            avatarColorMap={this.state.avatarColorMap}
                             pictureMap={this.state.pictureMap}
                             socket={this.socket}
                             scrollTimestamp={this.state.scrollTimestamp}
@@ -5254,15 +6598,100 @@ export class App extends React.Component<AppProps, AppState> {
                             ref={this.chatRef}
                             hide={!this.state.showChatColumn}
                           />
-                        )}
+                        </div>
                       </div>
                     </div>
                   </div>
                 </div>
+                {detailsVisible && (
+                  <RoomPanel
+                    id="details"
+                    title="Detalhes da sala"
+                    hint="fonte, envio, recepção e reprodução"
+                    open={this.state.showDetailsPanel}
+                    onToggle={() =>
+                      this.setState((state) => ({
+                        showDetailsPanel: !state.showDetailsPanel,
+                      }))
+                    }
+                    testId="details-panel"
+                  >
+                    <DetailsPanel details={roomDetails} />
+                  </RoomPanel>
+                )}
               </div>
             </div>
           </main>
         }
+        {this.state.showSoundDiagnostics && soundHelpVisible && (
+          <div
+            className={styles.soundDiagBackdrop}
+            onClick={() => this.setState({ showSoundDiagnostics: false })}
+          >
+            <div
+              className={styles.soundDiagPanel}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="sound-diag-title"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <h2 id="sound-diag-title" className={styles.soundDiagTitle}>
+                Estou sem som
+              </h2>
+              <p className={styles.soundDiagState}>
+                {describeAudioState(audioState)}
+              </p>
+              <ul className={styles.soundDiagList}>
+                <li>
+                  Confira se a saída é o alto-falante, não o Bluetooth ou outro
+                  aparelho.
+                </li>
+                <li>
+                  Volume deste player:{" "}
+                  {Math.round(this.Player().getVolume() * 100)}%. O WebCine não
+                  sobe esse volume sozinho.
+                </li>
+                <li>
+                  Faixa de áudio recebida:{" "}
+                  {hasLiveRemoteAudio ? "sim" : "não ou ainda não chegou"}.
+                </li>
+                <li>
+                  Mudo escolhido, mudo herdado e bloqueio do navegador são
+                  tratados de forma diferente; sua escolha de silenciar é
+                  mantida.
+                </li>
+              </ul>
+              <p className={styles.soundDiagNote}>
+                Esta tela mostra o que o player e a conexão informam. Ela não
+                mede o som físico do alto-falante nem o volume do aparelho.
+              </p>
+              <div className={styles.soundDiagActions}>
+                {(audioState.kind === "blocked" ||
+                  audioState.kind === "muted-inherited") && (
+                  <Button color="webgold" onClick={() => this.activateSound()}>
+                    Ativar som
+                  </Button>
+                )}
+                {this.isRemoteShareViewer() && (
+                  <Button
+                    variant="light"
+                    onClick={() => void this.recoverRemoteAudio()}
+                  >
+                    Tentar recuperar
+                  </Button>
+                )}
+                <Button
+                  variant="subtle"
+                  onClick={() =>
+                    this.setState({ showSoundDiagnostics: false })
+                  }
+                >
+                  Fechar
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
       </React.Fragment>
     );
   }

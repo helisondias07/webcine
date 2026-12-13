@@ -12,6 +12,8 @@ export type RtcStatsSummary = {
   cpuLimited: boolean;
   outboundFramesEncoded: number;
   inboundFreezeCount: number;
+  /** Receiver side: highest cumulative `framesDecoded` of inbound video. */
+  inboundFramesDecoded: number;
   inboundPacketsLost: number;
   inboundPacketsReceived: number;
 };
@@ -28,6 +30,7 @@ export function emptyRtcStatsSummary(): RtcStatsSummary {
     cpuLimited: false,
     outboundFramesEncoded: 0,
     inboundFreezeCount: 0,
+    inboundFramesDecoded: 0,
     inboundPacketsLost: 0,
     inboundPacketsReceived: 0,
   };
@@ -63,6 +66,10 @@ export function accumulateRtcReport(
       summary.inboundFreezeCount = Math.max(
         summary.inboundFreezeCount,
         Number(report.freezeCount ?? 0),
+      );
+      summary.inboundFramesDecoded = Math.max(
+        summary.inboundFramesDecoded,
+        Number(report.framesDecoded ?? 0),
       );
       summary.inboundPacketsLost += Number(report.packetsLost ?? 0);
       summary.inboundPacketsReceived += Number(report.packetsReceived ?? 0);
